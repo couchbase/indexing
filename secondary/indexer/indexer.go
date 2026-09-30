@@ -6911,6 +6911,18 @@ func (idx *indexer) removeIndexesFromStream(indexList []common.IndexInst,
 				if !idx.ValidateKeyspace(streamId, keyspaceId, collectionId, []string{bucketUUID}) {
 					logging.Errorf("Indexer::removeIndexesFromStream Keyspace Not Found "+
 						"For Stream %v KeyspaceId %v", streamId, keyspaceId)
+					// Stream is already STREAM_INACTIVE, so handleKeyspaceNotFound will skip
+					// cleanup. Tell the projector to drop the keyspace, or it keeps a cached
+					// endpoint to the data port that was just closed.
+					if isRemoveKeyspace {
+						idx.sendMsgToKVSender(cmd)
+						// wait for projector to drop the keyspace
+						if resp := <-respCh; resp.GetMsgType() != MSG_SUCCESS {
+							logging.Errorf("Indexer::removeIndexesFromStream Failed to drop keyspace "+
+								"from projector for Stream %v KeyspaceId %v SessionId %v. Response %v",
+								streamId, keyspaceId, sessionId, resp)
+						}
+					}
 					idx.internalRecvCh <- &MsgRecovery{mType: INDEXER_KEYSPACE_NOT_FOUND,
 						streamId:   streamId,
 						keyspaceId: keyspaceId,
