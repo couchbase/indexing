@@ -986,6 +986,25 @@ func IndexStatement(def IndexDefn, numPartitions int, numReplica int, printNodes
 			}
 			withExpr += fmt.Sprintf(" \"persist_full_vector\":%v", def.VectorMeta.PersistFullVector)
 		}
+
+		// persisted_vector_format applies to all vector indexes: on BHIVE dense indexes with a
+		// full vector it sets the full vector format, and on every index it drives the
+		// default centroid format.
+		if def.VectorMeta.GetPersistedVectorFormat() != VECTOR_FORMAT_FP32 {
+			if len(withExpr) != 0 {
+				withExpr += ","
+			}
+			withExpr += fmt.Sprintf(" \"persisted_vector_format\":\"%v\"", def.VectorMeta.GetPersistedVectorFormat())
+		}
+
+		// Emit centroid_format only when it differs from the default derived from
+		// persisted_vector_format, so that recreating the index gives the same format.
+		if def.VectorMeta.GetCentroidFormat() != def.VectorMeta.DefaultCentroidFormat() {
+			if len(withExpr) != 0 {
+				withExpr += ","
+			}
+			withExpr += fmt.Sprintf(" \"centroid_format\":\"%v\"", def.VectorMeta.GetCentroidFormat())
+		}
 	}
 
 	if len(withExpr) != 0 {
