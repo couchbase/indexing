@@ -182,6 +182,40 @@ func metricHelpLine(prefix, name string) string {
 	return metricsHelpLines[prefix+name]
 }
 
+// metricsWriter groups per-index samples by metric name, so that each metric
+// is written as one block under a single HELP/TYPE header, as the Prometheus
+// text format requires.
+type metricsWriter struct {
+	names   []string // metric names, in the order first added
+	types   map[string]string
+	samples map[string][]byte
+}
+
+func newMetricsWriter() *metricsWriter {
+	return &metricsWriter{
+		types:   make(map[string]string),
+		samples: make(map[string][]byte),
+	}
+}
+
+func (mw *metricsWriter) add(prefix, name, metricType, sample string) {
+	key := prefix + name
+	if _, ok := mw.types[key]; !ok {
+		mw.names = append(mw.names, key)
+		mw.types[key] = metricType
+	}
+	mw.samples[key] = append(mw.samples[key], sample...)
+}
+
+func (mw *metricsWriter) writeTo(out []byte) []byte {
+	for _, key := range mw.names {
+		out = append(out, metricsHelpLines[key]...)
+		out = append(out, "# TYPE "+key+" "+mw.types[key]+"\n"...)
+		out = append(out, mw.samples[key]...)
+	}
+	return out
+}
+
 // 0-2ms, 2ms-5ms, 5ms-10ms, 10ms-20ms, 20ms-30ms, 30ms-50ms, 50ms-100ms, 100ms-1000ms,
 // 1000ms-5000ms, 5000ms-10000ms, 10000ms-30000ms, 30000ms-60000ms, 60000ms-120000ms, 120000ms-Inf
 // 2 min coverage
@@ -2965,13 +2999,11 @@ func (s *IndexStats) addIndexStatsToMap(statMap *StatsMap, spec *statsSpec) {
 	}
 }
 
-func (s *IndexStats) populateMetrics(st []byte) []byte {
+func (s *IndexStats) populateMetrics(mw *metricsWriter) {
 	s.initializeScanStats()
 
 	var str, collectionLabels string
 	fmtStr := "%v%v{bucket=\"%v\", %vindex=\"%v\"} %v\n"
-	typeGaugeFmtStr := "# TYPE %v%v gauge\n"
-	typeCounterFmtStr := "# TYPE %v%v counter\n"
 
 	scope := s.scope
 	if scope == "" {
@@ -2985,242 +3017,169 @@ func (s *IndexStats) populateMetrics(st []byte) []byte {
 	collectionLabels = fmt.Sprintf("scope=\"%v\", collection=\"%v\", ", scope, collection)
 
 	rawDataSize := s.partnInt64Stats(func(ss *IndexStats) int64 { return ss.rawDataSize.Value() })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "raw_data_size"))...)
-	st = append(st, []byte(fmt.Sprintf(typeGaugeFmtStr, METRICS_PREFIX, "raw_data_size"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "raw_data_size", s.bucket, collectionLabels, s.dispName, rawDataSize)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "raw_data_size", "gauge", str)
 
 	var itemsCount int64
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "items_count"))...)
-	st = append(st, []byte(fmt.Sprintf(typeGaugeFmtStr, METRICS_PREFIX, "items_count"))...)
 	if s.useArrItemsCount {
 		itemsCount = s.partnInt64Stats(func(ss *IndexStats) int64 { return ss.arrItemsCount.Value() })
 		str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "items_count", s.bucket, collectionLabels, s.dispName, itemsCount)
-		st = append(st, []byte(str)...)
+		mw.add(METRICS_PREFIX, "items_count", "gauge", str)
 	} else {
 		itemsCount = s.partnInt64Stats(func(ss *IndexStats) int64 { return ss.itemsCount.Value() })
 		str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "items_count", s.bucket, collectionLabels, s.dispName, itemsCount)
-		st = append(st, []byte(str)...)
+		mw.add(METRICS_PREFIX, "items_count", "gauge", str)
 	}
 
 	scanDuration := s.int64Stats(func(ss *IndexStats) int64 { return ss.scanDuration.Value() })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "total_scan_duration"))...)
-	st = append(st, []byte(fmt.Sprintf(typeCounterFmtStr, METRICS_PREFIX, "total_scan_duration"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "total_scan_duration", s.bucket, collectionLabels, s.dispName, scanDuration)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "total_scan_duration", "counter", str)
 
 	numRowsScanned := s.partnInt64Stats(func(ss *IndexStats) int64 { return ss.numRowsScanned.Value() })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "num_rows_scanned"))...)
-	st = append(st, []byte(fmt.Sprintf(typeCounterFmtStr, METRICS_PREFIX, "num_rows_scanned"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "num_rows_scanned", s.bucket, collectionLabels, s.dispName, numRowsScanned)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "num_rows_scanned", "counter", str)
 
 	numRowsFiltered := s.partnInt64Stats(func(ss *IndexStats) int64 { return ss.numRowsFiltered.Value() })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "num_rows_filtered"))...)
-	st = append(st, []byte(fmt.Sprintf(typeCounterFmtStr, METRICS_PREFIX, "num_rows_filtered"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "num_rows_filtered", s.bucket, collectionLabels, s.dispName, numRowsFiltered)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "num_rows_filtered", "counter", str)
 
 	numRowsReranked := s.partnInt64Stats(func(ss *IndexStats) int64 { return ss.numRowsReranked.Value() })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "num_rows_reranked"))...)
-	st = append(st, []byte(fmt.Sprintf(typeCounterFmtStr, METRICS_PREFIX, "num_rows_reranked"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "num_rows_reranked", s.bucket, collectionLabels, s.dispName, numRowsReranked)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "num_rows_reranked", "counter", str)
 
 	diskSize := s.partnInt64Stats(func(ss *IndexStats) int64 { return ss.diskSize.Value() })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "disk_size"))...)
-	st = append(st, []byte(fmt.Sprintf(typeGaugeFmtStr, METRICS_PREFIX, "disk_size"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "disk_size", s.bucket, collectionLabels, s.dispName, diskSize)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "disk_size", "gauge", str)
 
 	dataSize := s.partnInt64Stats(func(ss *IndexStats) int64 { return ss.dataSize.Value() })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "data_size"))...)
-	st = append(st, []byte(fmt.Sprintf(typeGaugeFmtStr, METRICS_PREFIX, "data_size"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "data_size", s.bucket, collectionLabels, s.dispName, dataSize)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "data_size", "gauge", str)
 
 	scanBytesRead := s.int64Stats(func(ss *IndexStats) int64 { return ss.scanBytesRead.Value() })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "scan_bytes_read"))...)
-	st = append(st, []byte(fmt.Sprintf(typeCounterFmtStr, METRICS_PREFIX, "scan_bytes_read"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "scan_bytes_read", s.bucket, collectionLabels, s.dispName, scanBytesRead)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "scan_bytes_read", "counter", str)
 
 	memUsed := s.partnInt64Stats(func(ss *IndexStats) int64 { return ss.memUsed.Value() })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "memory_used"))...)
-	st = append(st, []byte(fmt.Sprintf(typeGaugeFmtStr, METRICS_PREFIX, "memory_used"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "memory_used", s.bucket, collectionLabels, s.dispName, memUsed)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "memory_used", "gauge", str)
 
 	numRowsReturned := s.int64Stats(func(ss *IndexStats) int64 { return ss.numRowsReturned.Value() })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "num_rows_returned"))...)
-	st = append(st, []byte(fmt.Sprintf(typeCounterFmtStr, METRICS_PREFIX, "num_rows_returned"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "num_rows_returned", s.bucket, collectionLabels, s.dispName, numRowsReturned)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "num_rows_returned", "counter", str)
 
 	indexState := s.int64Stats(func(ss *IndexStats) int64 { return int64(ss.indexState.Value()) })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "state"))...)
-	st = append(st, []byte(fmt.Sprintf(typeGaugeFmtStr, METRICS_PREFIX, "state"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "state", s.bucket, collectionLabels, s.dispName, indexState)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "state", "gauge", str)
 
 	numDocsPending := s.int64Stats(func(ss *IndexStats) int64 { return ss.numDocsPending.Value() })
 	if indexState == int64(common.INDEX_STATE_CREATED) {
 		numDocsPending = 0
 	}
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "num_docs_pending"))...)
-	st = append(st, []byte(fmt.Sprintf(typeGaugeFmtStr, METRICS_PREFIX, "num_docs_pending"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "num_docs_pending", s.bucket, collectionLabels, s.dispName, numDocsPending)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "num_docs_pending", "gauge", str)
 
 	numDocsIndexed := s.partnInt64Stats(func(ss *IndexStats) int64 { return ss.numDocsIndexed.Value() })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "num_docs_indexed"))...)
-	st = append(st, []byte(fmt.Sprintf(typeCounterFmtStr, METRICS_PREFIX, "num_docs_indexed"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "num_docs_indexed", s.bucket, collectionLabels, s.dispName, numDocsIndexed)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "num_docs_indexed", "counter", str)
 
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "num_requests"))...)
-	st = append(st, []byte(fmt.Sprintf(typeCounterFmtStr, METRICS_PREFIX, "num_requests"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "num_requests", s.bucket, collectionLabels, s.dispName, s.numRequests.Value())
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "num_requests", "counter", str)
 
 	numDocsQueued := s.int64Stats(func(ss *IndexStats) int64 { return ss.numDocsQueued.Value() })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "num_docs_queued"))...)
-	st = append(st, []byte(fmt.Sprintf(typeGaugeFmtStr, METRICS_PREFIX, "num_docs_queued"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "num_docs_queued", s.bucket, collectionLabels, s.dispName, numDocsQueued)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "num_docs_queued", "gauge", str)
 
 	cacheHits := s.partnInt64Stats(func(ss *IndexStats) int64 { return ss.cacheHits.Value() })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "cache_hits"))...)
-	st = append(st, []byte(fmt.Sprintf(typeCounterFmtStr, METRICS_PREFIX, "cache_hits"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "cache_hits", s.bucket, collectionLabels, s.dispName, cacheHits)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "cache_hits", "counter", str)
 
 	cacheMisses := s.partnInt64Stats(func(ss *IndexStats) int64 { return ss.cacheMisses.Value() })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "cache_misses"))...)
-	st = append(st, []byte(fmt.Sprintf(typeCounterFmtStr, METRICS_PREFIX, "cache_misses"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "cache_misses", s.bucket, collectionLabels, s.dispName, cacheMisses)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "cache_misses", "counter", str)
 
 	rCacheHits := s.partnInt64Stats(func(ss *IndexStats) int64 { return ss.rCacheHits.Value() })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "scan_cache_hits"))...)
-	st = append(st, []byte(fmt.Sprintf(typeCounterFmtStr, METRICS_PREFIX, "scan_cache_hits"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "scan_cache_hits", s.bucket, collectionLabels, s.dispName, rCacheHits)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "scan_cache_hits", "counter", str)
 
 	rCacheMisses := s.partnInt64Stats(func(ss *IndexStats) int64 { return ss.rCacheMisses.Value() })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "scan_cache_misses"))...)
-	st = append(st, []byte(fmt.Sprintf(typeCounterFmtStr, METRICS_PREFIX, "scan_cache_misses"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "scan_cache_misses", s.bucket, collectionLabels, s.dispName, rCacheMisses)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "scan_cache_misses", "counter", str)
 
 	dataSizeOnDisk := s.partnInt64Stats(func(ss *IndexStats) int64 { return ss.dataSizeOnDisk.Value() })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "data_size_on_disk"))...)
-	st = append(st, []byte(fmt.Sprintf(typeGaugeFmtStr, METRICS_PREFIX, "data_size_on_disk"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "data_size_on_disk", s.bucket, collectionLabels, s.dispName, dataSizeOnDisk)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "data_size_on_disk", "gauge", str)
 
 	logSpaceOnDisk := s.partnInt64Stats(func(ss *IndexStats) int64 { return ss.logSpaceOnDisk.Value() })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "log_space_on_disk"))...)
-	st = append(st, []byte(fmt.Sprintf(typeGaugeFmtStr, METRICS_PREFIX, "log_space_on_disk"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "log_space_on_disk", s.bucket, collectionLabels, s.dispName, logSpaceOnDisk)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "log_space_on_disk", "gauge", str)
 
 	numRecsInMem := s.partnInt64Stats(func(ss *IndexStats) int64 { return ss.numRecsInMem.Value() })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "recs_in_mem"))...)
-	st = append(st, []byte(fmt.Sprintf(typeGaugeFmtStr, METRICS_PREFIX, "recs_in_mem"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "recs_in_mem", s.bucket, collectionLabels, s.dispName, numRecsInMem)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "recs_in_mem", "gauge", str)
 
 	numRecsOnDisk := s.partnInt64Stats(func(ss *IndexStats) int64 { return ss.numRecsOnDisk.Value() })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "recs_on_disk"))...)
-	st = append(st, []byte(fmt.Sprintf(typeGaugeFmtStr, METRICS_PREFIX, "recs_on_disk"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "recs_on_disk", s.bucket, collectionLabels, s.dispName, numRecsOnDisk)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "recs_on_disk", "gauge", str)
 
 	avgItemSize := computeAvgItemSize(rawDataSize, itemsCount)
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "avg_item_size"))...)
-	st = append(st, []byte(fmt.Sprintf(typeGaugeFmtStr, METRICS_PREFIX, "avg_item_size"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "avg_item_size", s.bucket, collectionLabels, s.dispName, avgItemSize)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "avg_item_size", "gauge", str)
 
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "avg_scan_latency"))...)
-	st = append(st, []byte(fmt.Sprintf(typeGaugeFmtStr, METRICS_PREFIX, "avg_scan_latency"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "avg_scan_latency", s.bucket, collectionLabels, s.dispName, s.avgScanLatency.Value())
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "avg_scan_latency", "gauge", str)
 
 	fragPercent := s.partnAvgInt64Stats(func(ss *IndexStats) int64 { return ss.fragPercent.Value() })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "frag_percent"))...)
-	st = append(st, []byte(fmt.Sprintf(typeGaugeFmtStr, METRICS_PREFIX, "frag_percent"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "frag_percent", s.bucket, collectionLabels, s.dispName, fragPercent)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "frag_percent", "gauge", str)
 
 	avgDrainRate := s.partnInt64Stats(func(ss *IndexStats) int64 { return ss.avgDrainRate.Value() })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "avg_drain_rate"))...)
-	st = append(st, []byte(fmt.Sprintf(typeGaugeFmtStr, METRICS_PREFIX, "avg_drain_rate"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "avg_drain_rate", s.bucket, collectionLabels, s.dispName, avgDrainRate)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "avg_drain_rate", "gauge", str)
 
 	residentPercent := s.partnAvgInt64Stats(func(ss *IndexStats) int64 { return ss.residentPercent.Value() })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "resident_percent"))...)
-	st = append(st, []byte(fmt.Sprintf(typeGaugeFmtStr, METRICS_PREFIX, "resident_percent"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "resident_percent", s.bucket, collectionLabels, s.dispName, residentPercent)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "resident_percent", "gauge", str)
 
 	diskBytes := s.partnInt64Stats(func(ss *IndexStats) int64 { return ss.lastDiskBytes.Value() })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "disk_bytes"))...)
-	st = append(st, []byte(fmt.Sprintf(typeGaugeFmtStr, METRICS_PREFIX, "disk_bytes"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "disk_bytes", s.bucket, collectionLabels, s.dispName, diskBytes)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "disk_bytes", "gauge", str)
 
 	itemsFlushed := s.partnInt64Stats(func(ss *IndexStats) int64 { return ss.numItemsFlushed.Value() })
-	st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "num_items_flushed"))...)
-	st = append(st, []byte(fmt.Sprintf(typeCounterFmtStr, METRICS_PREFIX, "num_items_flushed"))...)
 	str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "num_items_flushed", s.bucket, collectionLabels, s.dispName, itemsFlushed)
-	st = append(st, []byte(str)...)
+	mw.add(METRICS_PREFIX, "num_items_flushed", "counter", str)
 
 	if s.isVectorIndex {
 		codebookSize := s.partnInt64Stats(func(ss *IndexStats) int64 { return ss.codebookSize.Value() })
-		st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "codebook_mem_usage"))...)
-		st = append(st, []byte(fmt.Sprintf(typeGaugeFmtStr, METRICS_PREFIX, "codebook_mem_usage"))...)
 		str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "codebook_mem_usage", s.bucket, collectionLabels, s.dispName, codebookSize)
-		st = append(st, []byte(str)...)
+		mw.add(METRICS_PREFIX, "codebook_mem_usage", "gauge", str)
 
 		cbTrainDuration := s.int64Stats(func(ss *IndexStats) int64 { return ss.cbTrainDuration.Value() })
-		st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "codebook_train_duration"))...)
-		st = append(st, []byte(fmt.Sprintf(typeGaugeFmtStr, METRICS_PREFIX, "codebook_train_duration"))...)
 		str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "codebook_train_duration", s.bucket, collectionLabels, s.dispName, cbTrainDuration)
-		st = append(st, []byte(str)...)
+		mw.add(METRICS_PREFIX, "codebook_train_duration", "gauge", str)
 	}
 
 	if s.isSparseIndex {
 		avgSparseNNZ := s.computeAvgSparseNNZ()
-		st = append(st, []byte(metricHelpLine(METRICS_PREFIX, "avg_sparse_nnz"))...)
-		st = append(st, []byte(fmt.Sprintf(typeGaugeFmtStr, METRICS_PREFIX, "avg_sparse_nnz"))...)
 		str = fmt.Sprintf(fmtStr, METRICS_PREFIX, "avg_sparse_nnz", s.bucket, collectionLabels, s.dispName, avgSparseNNZ)
-		st = append(st, []byte(str)...)
+		mw.add(METRICS_PREFIX, "avg_sparse_nnz", "gauge", str)
 	}
 
 	// Append partition level stats for partitioned indexes
 	if len(s.partitions) > 1 {
 		partnfmtStr := "%v%v{bucket=\"%v\", %vindex=\"%v\", partition=\"%v\"} %v\n"
-		partnTypeFmtStr := "# TYPE %v%v gauge\n"
 		for partnId, partnStat := range s.partitions {
 			var itemsCount int64
-			st = append(st, []byte(metricHelpLine(PARTN_METRICS_PREFIX, "items_count"))...)
-			st = append(st, []byte(fmt.Sprintf(partnTypeFmtStr, PARTN_METRICS_PREFIX, "items_count"))...)
 			if partnStat.useArrItemsCount {
 				itemsCount = partnStat.int64Stats(func(ss *IndexStats) int64 { return ss.arrItemsCount.Value() })
 				str = fmt.Sprintf(partnfmtStr, PARTN_METRICS_PREFIX, "items_count", s.bucket, collectionLabels, s.dispName, partnId, itemsCount)
-				st = append(st, []byte(str)...)
+				mw.add(PARTN_METRICS_PREFIX, "items_count", "gauge", str)
 			} else {
 				itemsCount = partnStat.int64Stats(func(ss *IndexStats) int64 { return ss.itemsCount.Value() })
 				str = fmt.Sprintf(partnfmtStr, PARTN_METRICS_PREFIX, "items_count", s.bucket, collectionLabels, s.dispName, partnId, itemsCount)
-				st = append(st, []byte(str)...)
+				mw.add(PARTN_METRICS_PREFIX, "items_count", "gauge", str)
 			}
 		}
 	}
-
-	return st
 }
 
 func parseIndexName(
@@ -3241,12 +3200,11 @@ func parseIndexName(
 	return "", "", "", "", "", false
 }
 
-func (is *IndexerStats) populateIsDivergingReplicaStat(out []byte) []byte {
+func (is *IndexerStats) populateIsDivergingReplicaStat(mw *metricsWriter) {
 	divergingReplicaIndexes := is.divergingReplicaIndexesMap.Get()
 
 	var str, collectionLabels string
 	fmtStr := "%v%v{bucket=\"%v\", %vindex=\"%v\", partition=\"%v\"} %v\n"
-	typeFmtStr := "# TYPE %v%v gauge\n"
 
 	for indexName := range divergingReplicaIndexes {
 		bucket, scope, collection, index, partn, ok := parseIndexName(indexName)
@@ -3255,20 +3213,28 @@ func (is *IndexerStats) populateIsDivergingReplicaStat(out []byte) []byte {
 		}
 
 		collectionLabels = fmt.Sprintf("scope=\"%v\", collection=\"%v\", ", scope, collection)
-		out = append(out, []byte(metricHelpLine(PARTN_METRICS_PREFIX, "is_diverging_replica"))...)
-		out = append(out, []byte(fmt.Sprintf(typeFmtStr, PARTN_METRICS_PREFIX, "is_diverging_replica"))...)
 		str = fmt.Sprintf(fmtStr, PARTN_METRICS_PREFIX, "is_diverging_replica", bucket, collectionLabels, index, partn, 1)
-		out = append(out, []byte(str)...)
+		mw.add(PARTN_METRICS_PREFIX, "is_diverging_replica", "gauge", str)
 	}
-	return out
 }
 
-func (is *IndexerStats) populateLostReplicaStat(out []byte) []byte {
+// populateHighCardinalityMetrics appends the per-index metrics to out,
+// grouped by metric name with one HELP/TYPE header per metric.
+func (is *IndexerStats) populateHighCardinalityMetrics(out []byte) []byte {
+	mw := newMetricsWriter()
+	for _, s := range is.indexes {
+		s.populateMetrics(mw)
+	}
+	is.populateIsDivergingReplicaStat(mw)
+	is.populateLostReplicaStat(mw)
+	return mw.writeTo(out)
+}
+
+func (is *IndexerStats) populateLostReplicaStat(mw *metricsWriter) {
 	indexesWithLostReplicas := is.lostReplicaIndexesMap.Get()
 
 	var str, collectionLabels string
 	fmtStr := "%v%v{bucket=\"%v\", %vindex=\"%v\", partition=\"%v\"} %v\n"
-	typeFmtStr := "# TYPE %v%v gauge\n"
 
 	for indexName, val := range indexesWithLostReplicas {
 		bucket, scope, collection, index, partn, ok := parseIndexName(indexName)
@@ -3288,13 +3254,10 @@ func (is *IndexerStats) populateLostReplicaStat(out []byte) []byte {
 		}
 
 		collectionLabels = fmt.Sprintf("scope=\"%v\", collection=\"%v\", ", scope, collection)
-		out = append(out, []byte(metricHelpLine(PARTN_METRICS_PREFIX, "num_lost_replicas"))...)
-		out = append(out, []byte(fmt.Sprintf(typeFmtStr, PARTN_METRICS_PREFIX, "num_lost_replicas"))...)
 		str = fmt.Sprintf(fmtStr, PARTN_METRICS_PREFIX, "num_lost_replicas", bucket,
 			collectionLabels, index, partn, lostReplicaCount)
-		out = append(out, []byte(str)...)
+		mw.add(PARTN_METRICS_PREFIX, "num_lost_replicas", "gauge", str)
 	}
-	return out
 }
 
 // MarshalJSON reworks the layout of the stats in child call GetStats, then marshals the result to a
@@ -4417,13 +4380,7 @@ func (s *statsManager) handleMetricsHigh(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	out := make([]byte, 0, len(is.indexes)*APPROX_METRIC_SIZE*APPROX_METRIC_COUNT)
-	for _, s := range is.indexes {
-		out = s.populateMetrics(out)
-	}
-
-	out = is.populateIsDivergingReplicaStat(out)
-	out = is.populateLostReplicaStat(out)
+	out := is.populateHighCardinalityMetrics(make([]byte, 0, len(is.indexes)*APPROX_METRIC_SIZE*APPROX_METRIC_COUNT))
 
 	if common.IsServerlessDeployment() {
 		func() {
