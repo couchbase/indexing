@@ -2,6 +2,7 @@ package functionaltests
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -3475,4 +3476,551 @@ func TestIndexEncryptionBhiveDropKeyIdleBucket(t *testing.T) {
 		log.Printf("%v: no trace of the dropped key %v is left in %v", t.Name(),
 			keyBeforeDrop, indexDir)
 	}
+}
+
+// Metadata repo encryption. The indexer metadata repo (gometa Magma repo) is
+// encrypted with the "other" DEKs.
+
+// metaRepoSettleDelay gives the indexer time to apply a key change before the
+// first check; checks then retry until metaRepoCheckTimeout.
+const metaRepoSettleDelay = 10 * time.Second
+const metaRepoCheckTimeout = 1 * time.Minute
+
+func setOtherEncryptionMethod(nodeIndex int, method string) error {
+	data := url.Values{}
+	data.Set("other.encryptionMethod", method)
+	return postEncrAtRestSettings(nodeIndex, data)
+}
+
+// setOtherDekRotationInterval needs setBypassEncrCfgRestrictions for intervals
+// below the minimum ns_server enforces. 0 turns rotation off.
+func setOtherDekRotationInterval(nodeIndex int, seconds int) error {
+	data := url.Values{}
+	data.Set("other.dekRotationInterval", fmt.Sprintf("%d", seconds))
+	return postEncrAtRestSettings(nodeIndex, data)
+}
+
+// forceOtherEncryption re-encrypts the "other" data with the active key. With
+// encryption disabled ns_server drops all the "other" DEKs, which decrypts it.
+func forceOtherEncryption(nodeIndex int) error {
+	address := "http://" + clusterconfig.Nodes[nodeIndex] +
+		"/controller/forceEncryptionAtRest/other"
+	req, err := http.NewRequest("POST", address, nil)
+	if err != nil {
+		return err
+	}
+	req.SetBasicAuth(clusterconfig.Username, clusterconfig.Password)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := ioutil.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+		return fmt.Errorf("request to %s failed with status code %d, body:%s",
+			address, resp.StatusCode, string(body))
+	}
+	log.Printf("Response from forceEncryptionAtRest/other: %s", string(body))
+	return nil
+}
+
+// getOtherEncrAtRestInfo returns the "other" settings ns_server reports,
+// including info.dataStatus aggregated over the nodes.
+func getOtherEncrAtRestInfo(nodeIndex int) (map[string]interface{}, error) {
+	address := "http://" + clusterconfig.Nodes[nodeIndex] +
+		"/settings/security/encryptionAtRest"
+	req, err := http.NewRequest("GET", address, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.SetBasicAuth(clusterconfig.Username, clusterconfig.Password)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := ioutil.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("request to %s failed with status code %d, body:%s",
+			address, resp.StatusCode, string(body))
+	}
+	var settings map[string]interface{}
+	if err := json.Unmarshal(body, &settings); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal %s: %v", string(body), err)
+	}
+	other, ok := settings["other"].(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("no \"other\" settings in %s", string(body))
+	}
+	return other, nil
+}
+
+// logOtherEncrStatus prints the "other" encryption status and returns its
+// dataStatus ("" if ns_server does not report one yet).
+func logOtherEncrStatus(nodeIndex int, stage string, t *testing.T) string {
+	other, err := getOtherEncrAtRestInfo(nodeIndex)
+	FailTestIfError(err, fmt.Sprintf("[%s] Error reading other encryption settings", stage), t)
+
+	info, _ := other["info"].(map[string]interface{})
+	dataStatus, _ := info["dataStatus"].(string)
+	log.Printf("[%s] other.encryptionMethod:%v dataStatus:%v dekNumber:%v issues:%v",
+		stage, other["encryptionMethod"], dataStatus, info["dekNumber"], info["issues"])
+	return dataStatus
+}
+
+// fmtKeyIds formats key ids for messages, showing "" as <unencrypted>.
+func fmtKeyIds(keyIds []string) string {
+	out := make([]string, len(keyIds))
+	for i, k := range keyIds {
+		if k == "" {
+			out[i] = "<unencrypted>"
+		} else {
+			out[i] = k
+		}
+	}
+	return "[" + strings.Join(out, ", ") + "]"
+}
+
+// inUseKeysError describes why reading the in-use keys failed, if it did.
+func inUseKeysError(err error) string {
+	if err == nil {
+		return ""
+	}
+	return fmt.Sprintf(" (last read failed: %v)", err)
+}
+
+// waitForOtherInUseKeys waits for the indexer to report the want keys in use
+// for the "other" key type, "" being the unencrypted key. With exact, no other
+// key may be reported.
+func waitForOtherInUseKeys(nodeIndex int, want []string, exact bool, stage string,
+	t *testing.T) {
+
+	time.Sleep(metaRepoSettleDelay)
+	deadline := time.Now().Add(metaRepoCheckTimeout)
+	for {
+		got, err := getInUseKeyIds(nodeIndex, "other", "")
+		if err == nil {
+			log.Printf("[%s] indexer in-use other keys: %s", stage, fmtKeyIds(got))
+			gotSet := make(map[string]bool, len(got))
+			for _, k := range got {
+				gotSet[k] = true
+			}
+			ok := !exact || len(gotSet) == len(want)
+			for _, k := range want {
+				ok = ok && gotSet[k]
+			}
+			if ok {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			if exact {
+				t.Fatalf("[%s] indexer in-use other keys are %s, want exactly %s%s",
+					stage, fmtKeyIds(got), fmtKeyIds(want), inUseKeysError(err))
+			}
+			t.Fatalf("[%s] indexer in-use other keys are %s, want them to include %s%s",
+				stage, fmtKeyIds(got), fmtKeyIds(want), inUseKeysError(err))
+		}
+		time.Sleep(5 * time.Second)
+	}
+}
+
+// waitForNewOtherInUseKey waits for the indexer to report a real "other" key
+// in use that is not in old, and returns it.
+func waitForNewOtherInUseKey(nodeIndex int, old []string, stage string, t *testing.T) string {
+	time.Sleep(metaRepoSettleDelay)
+	deadline := time.Now().Add(metaRepoCheckTimeout)
+	for {
+		got, err := getInUseKeyIds(nodeIndex, "other", "")
+		if err == nil {
+			log.Printf("[%s] indexer in-use other keys: %s", stage, fmtKeyIds(got))
+			if keyId, err := filterKeyId(got, append([]string{""}, old...)); err == nil {
+				return keyId
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("[%s] indexer in-use other keys are %s, want them to include a new key, "+
+				"not one of %s%s", stage, fmtKeyIds(got), fmtKeyIds(append([]string{""}, old...)),
+				inUseKeysError(err))
+		}
+		time.Sleep(5 * time.Second)
+	}
+}
+
+// sstableKeyId returns the key id in a Magma sstable header, "" for an
+// unencrypted sstable. The file starts with the header block: a 10 byte block
+// header (magic, checksum, size, flags), a uint32 version and, from version 2,
+// an SSTableHeader flatbuffer whose third field is encryption_key_id.
+func sstableKeyId(path string) (string, error) {
+	fd, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer fd.Close()
+
+	const blockHdrSz = 10
+	hdr := make([]byte, blockHdrSz)
+	if _, err := io.ReadFull(fd, hdr); err != nil {
+		return "", err
+	}
+	if hdr[0] != 0x3a {
+		return "", fmt.Errorf("%s: bad block magic %#x", path, hdr[0])
+	}
+	size := binary.LittleEndian.Uint32(hdr[5:9])
+	if size < 8 || size > 4096 {
+		return "", fmt.Errorf("%s: bad header block size %d", path, size)
+	}
+	data := make([]byte, size)
+	if _, err := io.ReadFull(fd, data); err != nil {
+		return "", err
+	}
+	if version := binary.LittleEndian.Uint32(data); version < 2 {
+		return "", nil // no encryption before version 2
+	}
+
+	fb := data[4:]
+	u16 := func(off int) int { return int(binary.LittleEndian.Uint16(fb[off:])) }
+	u32 := func(off int) int { return int(binary.LittleEndian.Uint32(fb[off:])) }
+	bad := fmt.Errorf("%s: malformed sstable header", path)
+	if len(fb) < 4 {
+		return "", bad
+	}
+	table := u32(0)
+	if table+4 > len(fb) {
+		return "", bad
+	}
+	vtable := table - int(int32(binary.LittleEndian.Uint32(fb[table:])))
+	if vtable < 0 || vtable+4 > len(fb) {
+		return "", bad
+	}
+	const keyIdField = 2
+	fieldPos := vtable + 4 + 2*keyIdField
+	if fieldPos+2 > vtable+u16(vtable) {
+		return "", nil // field not in vtable
+	}
+	fieldOff := u16(fieldPos)
+	if fieldOff == 0 {
+		return "", nil // field not set
+	}
+	strPos := table + fieldOff
+	if strPos+4 > len(fb) {
+		return "", bad
+	}
+	strPos += u32(strPos)
+	if strPos+4 > len(fb) || strPos+4+u32(strPos) > len(fb) {
+		return "", bad
+	}
+	return string(fb[strPos+4 : strPos+4+u32(strPos)]), nil
+}
+
+// metaRepoSSTableKeys returns, per key id, the metadata repo sstables on disk
+// encrypted with it, "" being unencrypted.
+// metaRepoSSTables holds the metadata repo sstables on disk per key id,
+// "" being unencrypted, and the ones whose header could not be read.
+type metaRepoSSTables struct {
+	keys       map[string][]string
+	unreadable map[string]string // file -> reason
+}
+
+func metaRepoSSTableKeys(repoDir string, t *testing.T) metaRepoSSTables {
+	keys := make(map[string][]string)
+	unreadable := make(map[string]string)
+	err := filepath.Walk(repoDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil // purged while walking
+			}
+			return err
+		}
+		if info.IsDir() || !strings.HasPrefix(info.Name(), "sstable.") ||
+			!strings.HasSuffix(info.Name(), ".data") {
+			return nil
+		}
+		keyId, err := sstableKeyId(path)
+		if os.IsNotExist(err) {
+			return nil // purged while walking
+		}
+		rel, _ := filepath.Rel(repoDir, path)
+		if err != nil {
+			unreadable[rel] = err.Error()
+			return nil
+		}
+		keys[keyId] = append(keys[keyId], rel)
+		return nil
+	})
+	FailTestIfError(err, "Error reading metadata repo sstables", t)
+	return metaRepoSSTables{keys: keys, unreadable: unreadable}
+}
+
+func logMetaRepoSSTableKeys(sst metaRepoSSTables, stage string) {
+	for keyId, files := range sst.keys {
+		if keyId != "" {
+			log.Printf("[%s] metadata sstables encrypted with key %s: %d %v", stage,
+				keyId, len(files), files)
+		}
+	}
+	if files := sst.keys[""]; len(files) > 0 {
+		log.Printf("[%s] metadata sstables unencrypted: %d %v", stage, len(files), files)
+	}
+	if len(sst.unreadable) > 0 {
+		log.Printf("[%s] metadata sstables unreadable: %d %v", stage,
+			len(sst.unreadable), sst.unreadable)
+	}
+}
+
+// metaRepoSSTablesProblems describes the unreadable sstables and the ones
+// using an unexpected key, "" being unencrypted.
+func metaRepoSSTablesProblems(sst metaRepoSSTables, unexpected []string) string {
+	var problems []string
+	if len(sst.unreadable) > 0 {
+		problems = append(problems, fmt.Sprintf("unreadable: %d %v",
+			len(sst.unreadable), sst.unreadable))
+	}
+	for _, k := range unexpected {
+		files := sst.keys[k]
+		if len(files) == 0 {
+			continue
+		}
+		if k == "" {
+			problems = append(problems, fmt.Sprintf("unencrypted, not expected: %d %v",
+				len(files), files))
+		} else {
+			problems = append(problems, fmt.Sprintf("encrypted with key %s, not expected: %d %v",
+				k, len(files), files))
+		}
+	}
+	return strings.Join(problems, "; ")
+}
+
+// waitForMetaRepoSSTableKeys waits until every metadata repo sstable on disk
+// is readable and encrypted with one of the want keys, "" being unencrypted,
+// and each of them is used.
+func waitForMetaRepoSSTableKeys(repoDir string, want []string, stage string, t *testing.T) {
+	wantSet := make(map[string]bool, len(want))
+	for _, k := range want {
+		wantSet[k] = true
+	}
+	deadline := time.Now().Add(metaRepoCheckTimeout)
+	for {
+		sst := metaRepoSSTableKeys(repoDir, t)
+		var unexpected []string
+		for k := range sst.keys {
+			if !wantSet[k] {
+				unexpected = append(unexpected, k)
+			}
+		}
+		ok := len(sst.unreadable) == 0 && len(unexpected) == 0 && len(sst.keys) == len(wantSet)
+		if ok || time.Now().After(deadline) {
+			logMetaRepoSSTableKeys(sst, stage)
+		}
+		if ok {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("[%s] metadata sstables on disk use keys %s, want exactly %s. %s",
+				stage, fmtKeyIds(keySetToSlice(stringSliceMapKeys(sst.keys))), fmtKeyIds(want),
+				metaRepoSSTablesProblems(sst, unexpected))
+		}
+		time.Sleep(5 * time.Second)
+	}
+}
+
+// waitForMetaRepoSSTablesWithout waits until every metadata repo sstable on
+// disk is readable and none is encrypted with one of the absent keys, ""
+// being unencrypted. With no absent keys it only checks readability.
+func waitForMetaRepoSSTablesWithout(repoDir string, absent []string, stage string,
+	t *testing.T) {
+
+	deadline := time.Now().Add(metaRepoCheckTimeout)
+	for {
+		sst := metaRepoSSTableKeys(repoDir, t)
+		var present []string
+		for _, k := range absent {
+			if len(sst.keys[k]) > 0 {
+				present = append(present, k)
+			}
+		}
+		ok := len(sst.unreadable) == 0 && len(present) == 0
+		if ok || time.Now().After(deadline) {
+			logMetaRepoSSTableKeys(sst, stage)
+		}
+		if ok {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("[%s] metadata sstables on disk use keys %s, want none with %s. %s",
+				stage, fmtKeyIds(keySetToSlice(stringSliceMapKeys(sst.keys))), fmtKeyIds(absent),
+				metaRepoSSTablesProblems(sst, present))
+		}
+		time.Sleep(5 * time.Second)
+	}
+}
+
+func stringSliceMapKeys(m map[string][]string) map[string]bool {
+	set := make(map[string]bool, len(m))
+	for k := range m {
+		set[k] = true
+	}
+	return set
+}
+
+// TestMetadataEncryption checks indexer metadata repo encryption ("other"
+// EaR type) on one indexer node. Each step but the restart creates an
+// index, changes the encryption and checks the keys in use from the
+// GetInUseKeys endpoint and the key of each metadata sstable on disk:
+//  1. enable: key1 becomes active
+//  2. force encrypt: only key1 in use, all sstables on key1
+//  3. restart indexer: same as 2; the metadatarepo is now opened with key1
+//  4. rotate: 45s interval until key2 appears, then rotation off; only key1
+//     and key2 in use, no sstable unencrypted
+//  5. disable: unencrypted key becomes active
+//  6. force decrypt: only unencrypted in use, all sstables unencrypted
+//  7. force enable: key3 only, all sstables on key3
+//  8. force decrypt: disable and force again, all sstables unencrypted
+//
+// Unreadable sstables fail every step. The indexes are dropped at the end.
+func TestMetadataEncryption(t *testing.T) {
+	bucketName := "default"
+	nodeKv := 0
+	nodeIndex := 1
+	node := clusterconfig.Nodes[nodeIndex]
+	repoDir := filepath.Join(getIndexStorageDirOnNode(node, t), "metadata_repo_v2")
+	with := []byte("{\"nodes\": [\"" + node + "\"]}")
+
+	// Indexes of the old bucket block creating indexes on the new one until
+	// the indexer cleans them up, which it checks every 10s.
+	err := secondaryindex.DropAllSecondaryIndexes(indexManagementAddress)
+	FailTestIfError(err, "Error dropping all indexes", t)
+
+	kvutility.DeleteBucket(bucketName, "", clusterconfig.Username, clusterconfig.Password, kvaddress)
+	kvutility.CreateBucket(bucketName, "sasl", "", clusterconfig.Username, clusterconfig.Password, kvaddress, "256", "")
+	time.Sleep(2 * time.Second)
+
+	docs := generateDocs(1000, "users.prod")
+	kvutility.SetKeyValues(docs, bucketName, "", clusterconfig.KVAddress)
+
+	var indexes []string
+	createIndex := func(stage string) {
+		indexName := fmt.Sprintf("idx_meta_encr_%d", len(indexes)+1)
+		err := secondaryindex.CreateSecondaryIndex(indexName, bucketName, indexManagementAddress,
+			"", []string{"age"}, false, with, true, defaultIndexActiveTimeout, nil)
+		FailTestIfError(err, fmt.Sprintf("[%s] Error creating index %s", stage, indexName), t)
+		indexes = append(indexes, indexName)
+		log.Printf("[%s] created index %s", stage, indexName)
+	}
+
+	t.Cleanup(func() {
+		for _, indexName := range indexes {
+			if err := secondaryindex.DropSecondaryIndex(indexName, bucketName, indexManagementAddress); err != nil {
+				log.Printf("Warning: could not drop index %s: %v", indexName, err)
+			}
+		}
+		if err := setOtherEncryptionMethod(nodeKv, "disabled"); err != nil {
+			log.Printf("Warning: could not disable other encryption: %v", err)
+		} else if err := forceOtherEncryption(nodeKv); err != nil {
+			log.Printf("Warning: could not force other decryption: %v", err)
+		}
+	})
+
+	logOtherEncrStatus(nodeKv, "initial", t)
+
+	// 1. enable: repo starts using a real key
+	stage := "enable"
+	createIndex(stage)
+	err = setOtherEncryptionMethod(nodeKv, "nodeSecretManager")
+	FailTestIfError(err, "Error enabling other encryption", t)
+	key1 := waitForNewOtherInUseKey(nodeIndex, nil, stage, t)
+	log.Printf("[%s] metadata repo key: %s", stage, key1)
+	logOtherEncrStatus(nodeKv, stage, t)
+	waitForMetaRepoSSTablesWithout(repoDir, nil, stage, t)
+
+	// 2. force encrypt: unencrypted data rewritten with key1
+	stage = "force encrypt"
+	createIndex(stage)
+	err = forceOtherEncryption(nodeKv)
+	FailTestIfError(err, "Error forcing other encryption", t)
+	waitForOtherInUseKeys(nodeIndex, []string{key1}, true, stage, t)
+	waitForMetaRepoSSTableKeys(repoDir, []string{key1}, stage, t)
+	logOtherEncrStatus(nodeKv, stage, t)
+
+	// 3. restart: reopen the repo with encryption enabled
+	forceKillIndexer()
+	err = secondaryindex.WaitForIndexerActive(clusterconfig.Username, clusterconfig.Password, node)
+	FailTestIfError(err, "Indexer did not come back up after restart", t)
+	stage = "restart"
+	waitForOtherInUseKeys(nodeIndex, []string{key1}, true, stage, t)
+	waitForMetaRepoSSTableKeys(repoDir, []string{key1}, stage, t)
+
+	// 4. rotate: one rotation to key2, key1 still holds the older data
+	stage = "rotate"
+	createIndex(stage)
+	err = setBypassEncrCfgRestrictions(nodeKv)
+	FailTestIfError(err, "Error in setBypassEncrCfgRestrictions", t)
+	other, err := getOtherEncrAtRestInfo(nodeKv)
+	FailTestIfError(err, "Error reading other encryption settings", t)
+	origInterval, _ := other["dekRotationInterval"].(float64)
+	restoreInterval := func() {
+		if err := setOtherDekRotationInterval(nodeKv, int(origInterval)); err != nil {
+			log.Printf("Warning: could not restore other.dekRotationInterval to %v: %v",
+				origInterval, err)
+		}
+	}
+	t.Cleanup(restoreInterval)
+	// key1 is older than 45s, so it rotates on the next check; the 45s to the
+	// one after leave time to turn rotation off once key2 shows up
+	err = setOtherDekRotationInterval(nodeKv, 45)
+	FailTestIfError(err, "Error setting other.dekRotationInterval", t)
+	key2 := waitForNewOtherInUseKey(nodeIndex, []string{key1}, stage, t)
+	err = setOtherDekRotationInterval(nodeKv, 0) // 0 turns rotation off
+	FailTestIfError(err, "Error turning off other DEK rotation", t)
+	log.Printf("[%s] metadata repo key: %s, rotated from %s", stage, key2, key1)
+	waitForOtherInUseKeys(nodeIndex, []string{key1, key2}, true, stage, t)
+	waitForMetaRepoSSTablesWithout(repoDir, []string{""}, stage, t)
+	logOtherEncrStatus(nodeKv, stage, t)
+
+	// 5. disable: repo starts using the unencrypted key
+	stage = "disable"
+	createIndex(stage)
+	err = setOtherEncryptionMethod(nodeKv, "disabled")
+	FailTestIfError(err, "Error disabling other encryption", t)
+	waitForOtherInUseKeys(nodeIndex, []string{""}, false, stage, t)
+	logOtherEncrStatus(nodeKv, stage, t)
+	waitForMetaRepoSSTablesWithout(repoDir, nil, stage, t)
+
+	// 6. force decrypt: key1 and key2 data rewritten unencrypted
+	stage = "force decrypt"
+	createIndex(stage)
+	err = forceOtherEncryption(nodeKv)
+	FailTestIfError(err, "Error forcing other decryption", t)
+	waitForOtherInUseKeys(nodeIndex, []string{""}, true, stage, t)
+	waitForMetaRepoSSTableKeys(repoDir, []string{""}, stage, t)
+	logOtherEncrStatus(nodeKv, stage, t)
+
+	// 7. force enable: enable, then rewrite the unencrypted data with key3
+	stage = "force enable"
+	createIndex(stage)
+	err = setOtherEncryptionMethod(nodeKv, "nodeSecretManager")
+	FailTestIfError(err, "Error enabling other encryption", t)
+	key3 := waitForNewOtherInUseKey(nodeIndex, []string{key1, key2}, stage, t)
+	log.Printf("[%s] metadata repo key: %s", stage, key3)
+	err = forceOtherEncryption(nodeKv)
+	FailTestIfError(err, "Error forcing other encryption", t)
+	waitForOtherInUseKeys(nodeIndex, []string{key3}, true, stage, t)
+	waitForMetaRepoSSTableKeys(repoDir, []string{key3}, stage, t)
+	logOtherEncrStatus(nodeKv, stage, t)
+
+	// 8. force decrypt again: disable, then rewrite the key3 data unencrypted
+	stage = "final force decrypt"
+	createIndex(stage)
+	err = setOtherEncryptionMethod(nodeKv, "disabled")
+	FailTestIfError(err, "Error disabling other encryption", t)
+	waitForOtherInUseKeys(nodeIndex, []string{""}, false, stage, t)
+	err = forceOtherEncryption(nodeKv)
+	FailTestIfError(err, "Error forcing other decryption", t)
+	waitForOtherInUseKeys(nodeIndex, []string{""}, true, stage, t)
+	waitForMetaRepoSSTableKeys(repoDir, []string{""}, stage, t)
+	logOtherEncrStatus(nodeKv, stage, t)
 }
