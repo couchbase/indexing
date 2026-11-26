@@ -483,7 +483,7 @@ func (b *metadataClient) GetScanports() (queryports []string) {
 
 // GetScanport implements BridgeAccessor{} interface.
 func (b *metadataClient) GetScanport(defnID uint64, excludes map[common.IndexDefnId]map[common.PartitionId]map[uint64]bool,
-	skips map[common.IndexDefnId]bool) (qp []string,
+	skips map[common.IndexDefnId]bool, rebalExcludes map[scanTarget]bool) (qp []string,
 	targetDefnID uint64, in []uint64, rt []int64, pid [][]common.PartitionId, numPartitions uint32, ok bool) {
 
 	var insts map[common.PartitionId]*mclient.InstanceDefn
@@ -503,7 +503,7 @@ func (b *metadataClient) GetScanport(defnID uint64, excludes map[common.IndexDef
 		n++
 	}
 
-	insts, rollbackTimes, ok = b.pickRandom(replicas[:n], defnID, excludes[common.IndexDefnId(defnID)])
+	insts, rollbackTimes, ok = b.pickRandom(replicas[:n], defnID, excludes[common.IndexDefnId(defnID)], rebalExcludes)
 	if !ok {
 		if len(currmeta.equivalents[common.IndexDefnId(defnID)]) > 1 || len(currmeta.replicas[common.IndexDefnId(defnID)]) > 1 {
 			// skip this index definition for retry only if there is equivalent index or replica
@@ -1069,7 +1069,7 @@ func (b *metadataClient) pickEquivalent(defnID uint64, skips map[common.IndexDef
 // 1) a map of partition Id and index instance
 // 2) a map of partition Id and rollback timestamp
 func (b *metadataClient) pickRandom(replicas []uint64, defnID uint64,
-	excludes map[common.PartitionId]map[uint64]bool) (map[common.PartitionId]*mclient.InstanceDefn, map[common.PartitionId]int64, bool) {
+	excludes map[common.PartitionId]map[uint64]bool, rebalExcludes map[scanTarget]bool) (map[common.PartitionId]*mclient.InstanceDefn, map[common.PartitionId]int64, bool) {
 
 	//
 	// Determine number of partitions and its range
@@ -1194,7 +1194,11 @@ func (b *metadataClient) pickRandom(replicas []uint64, defnID uint64,
 			// try to find an indexer under rebalancing
 			for _, instId := range allReplicas {
 				if inst, ok := currmeta.rebalInsts[common.IndexInstId(instId)]; ok {
-					if _, ok := inst.IndexerId[common.PartitionId(partnId)]; ok {
+					if indexerId, ok := inst.IndexerId[common.PartitionId(partnId)]; ok {
+						target := scanTarget{currmeta.queryports[indexerId], instId, common.PartitionId(partnId)}
+						if rebalExcludes[target] {
+							continue
+						}
 						chosenInst[common.PartitionId(partnId)] = inst
 						chosenTimestamp[common.PartitionId(partnId)] = 0
 					}

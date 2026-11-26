@@ -259,7 +259,8 @@ type BridgeAccessor interface {
 	GetScanport(
 		defnID uint64,
 		excludes map[common.IndexDefnId]map[common.PartitionId]map[uint64]bool,
-		skips map[common.IndexDefnId]bool) (queryport []string, targetDefnID uint64, targetInstID []uint64,
+		skips map[common.IndexDefnId]bool,
+		rebalExcludes map[scanTarget]bool) (queryport []string, targetDefnID uint64, targetInstID []uint64,
 		rollbackTime []int64, partition [][]common.PartitionId, numPartitions uint32, ok bool)
 
 	// GetIndexDefn will return the index-definition structure for defnID.
@@ -1366,7 +1367,7 @@ func (c *GsiClient) StorageStatistics(defnID uint64, requestId string) ([]map[st
 		return nil, nil
 	}
 
-	if queryports, _, targetInstIds, _, partitions, _, ok := c.bridge.GetScanport(defnID, excludes, skips); ok {
+	if queryports, _, targetInstIds, _, partitions, _, ok := c.bridge.GetScanport(defnID, excludes, skips, nil); ok {
 
 		// urls is list of Stats REST endpoints for all indexer nodes
 		// hosting the requested index
@@ -1827,6 +1828,11 @@ func (c *GsiClient) doScan(defnID uint64, requestId string, broker *RequestBroke
 	var excludes map[common.IndexDefnId]map[common.PartitionId]map[uint64]bool
 	var err error
 
+	// Targets that failed since the last client refresh.  excludes cannot tell apart
+	// an active and an in-rebalance copy of the same instance, so the rebalance
+	// fallback in pickRandom() uses this instead.
+	failed := make(map[scanTarget]bool)
+
 	broker.SetResponseTimer(c.bridge.Timeit)
 	skips := make(map[common.IndexDefnId]bool)
 	partnSets := broker.GetPartnSets()
@@ -1845,7 +1851,13 @@ func (c *GsiClient) doScan(defnID uint64, requestId string, broker *RequestBroke
 		retryCount++
 		foundScanport := false
 
-		queryports, targetDefnID, targetInstIds, rollbackTimes, partitions, numPartitions, ok := c.bridge.GetScanport(defnID, excludes, skips)
+		queryports, targetDefnID, targetInstIds, rollbackTimes, partitions, numPartitions, ok := c.bridge.GetScanport(defnID, excludes, skips, failed)
+
+		// excludes is kept by defnID, so an equivalent index can repeat a failed target.
+		for ok && repeatsFailedTarget(failed, queryports, targetInstIds, partitions) {
+			skips[common.IndexDefnId(targetDefnID)] = true
+			queryports, targetDefnID, targetInstIds, rollbackTimes, partitions, numPartitions, ok = c.bridge.GetScanport(defnID, excludes, skips, failed)
+		}
 
 		if broker.scanReport != nil && defnID != uint64(broker.scanReport.DefnID) {
 			broker.scanReport.DefnID = common.IndexDefnId(defnID)
@@ -1874,6 +1886,7 @@ func (c *GsiClient) doScan(defnID uint64, requestId string, broker *RequestBroke
 				}
 
 				excludes = c.updateExcludes(defnID, excludes, scan_errs)
+				recordFailedTargets(failed, queryports, targetInstIds, partitions, scan_errs)
 				if len(scan_errs) != 0 && partial {
 					// partially succeeded scans, we don't reset-hash and we don't retry
 					return 0, getScanError(scan_errs)
@@ -1907,6 +1920,7 @@ func (c *GsiClient) doScan(defnID uint64, requestId string, broker *RequestBroke
 		if i = i + 1; i < retry {
 			excludes = nil
 			skips = make(map[common.IndexDefnId]bool)
+			failed = make(map[scanTarget]bool)
 			broker.SetRetry(true)
 			logging.Warnf(
 				"Fail to find indexers to satisfy query request.  Trying scan again for index %v, reqId:%v : %v ...\n",
@@ -1924,6 +1938,52 @@ func (c *GsiClient) doScan(defnID uint64, requestId string, broker *RequestBroke
 		return 0, err
 	}
 	return 0, ErrorNoHost
+}
+
+// scanTarget is a partition of an index instance served by a specific indexer.
+// The queryport tells apart an active copy and an in-rebalance copy of a
+// partition, which share the instance id.
+type scanTarget struct {
+	queryport string
+	instId    uint64
+	partnId   common.PartitionId
+}
+
+// recordFailedTargets adds every target with an error in errMap to failed.
+func recordFailedTargets(failed map[scanTarget]bool, queryports []string, instIds []uint64,
+	partitions [][]common.PartitionId, errMap map[common.PartitionId]map[uint64]error) {
+
+	if len(queryports) != len(instIds) || len(queryports) != len(partitions) {
+		return
+	}
+
+	for i, queryport := range queryports {
+		for _, partnId := range partitions[i] {
+			if _, ok := errMap[partnId][instIds[i]]; ok {
+				failed[scanTarget{queryport, instIds[i], partnId}] = true
+			}
+		}
+	}
+}
+
+// repeatsFailedTarget returns true if the pick sends any partition to a
+// target that has already failed.
+func repeatsFailedTarget(failed map[scanTarget]bool, queryports []string, instIds []uint64,
+	partitions [][]common.PartitionId) bool {
+
+	if len(failed) == 0 || len(queryports) != len(instIds) || len(queryports) != len(partitions) {
+		return false
+	}
+
+	for i, queryport := range queryports {
+		for _, partnId := range partitions[i] {
+			if failed[scanTarget{queryport, instIds[i], partnId}] {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 func (c *GsiClient) isTimeit(errMap map[common.PartitionId]map[uint64]error) bool {
