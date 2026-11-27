@@ -2803,9 +2803,9 @@ var SystemConfig = Config{
 		false, // case-insensitive
 	},
 	"indexer.timekeeper.rollback.StreamBeginWaitTime": ConfigValue{
-		30 * 60, // 30 minutes
+		30, // 30 seconds
 		"Max wait time after the last received stream begin (in second) before rollback takes place during stream repair. ",
-		30 * 60,
+		30,
 		true,  // mutable
 		false, // case-insensitive
 	},
