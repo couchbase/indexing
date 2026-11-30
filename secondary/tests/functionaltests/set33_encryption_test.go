@@ -9,6 +9,7 @@ import (
 	"io/ioutil"
 	"log"
 	"math"
+	"math/rand"
 	"net/http"
 	"net/url"
 	"os"
@@ -1816,6 +1817,818 @@ func TestPlasmaCodebookEncryption(t *testing.T) {
 	// Delete bucket encryption key
 	err = deleteBucketEncryptionKey(nodeIndex, keyIdStr)
 	FailTestIfError(err, "Error in deleteBucketEncryptionKey", t)
+}
+
+const (
+	// 9728 centroids x 4096 dims x 4 bytes = 152MiB of coarse centroids, for a
+	// ~206MiB codebook file. Faiss builds the centroid HNSW graph
+	// single-threaded; its cost grows with nlist x dim.
+	largeCodebookDim   = 4096
+	largeCodebookNlist = 9728
+	// Codebook size depends only on nlist. Docs must exceed train_list so KV
+	// random sampling can return exactly train_list vectors; 20K leaves ~22% slack.
+	largeCodebookNumDocs   = 20000
+	largeCodebookMinSize   = int64(largeCodebookNlist) * largeCodebookDim * 4
+	largeCodebookLoadBatch = 1000
+)
+
+// loadLargeCodebookDocs loads numDocs docs with a random dim-sized vector of
+// single-digit integers, keeping each doc ~2 bytes per dimension.
+// It returns the vector of the first doc for use as a query vector.
+func loadLargeCodebookDocs(bucketName string, numDocs, dim int) []int {
+	rnd := rand.New(rand.NewSource(1))
+	var queryVec []int
+	for start := 0; start < numDocs; start += largeCodebookLoadBatch {
+		kvs := make(tc.KeyValues, largeCodebookLoadBatch)
+		for i := start; i < min(start+largeCodebookLoadBatch, numDocs); i++ {
+			vec := make([]int, dim)
+			for j := range vec {
+				vec[j] = rnd.Intn(10)
+			}
+			if i == 0 {
+				queryVec = vec
+			}
+			kvs[fmt.Sprintf("doc_%v", i)] = map[string]interface{}{"vec": vec}
+		}
+		kvutility.SetKeyValues(kvs, bucketName, "", clusterconfig.KVAddress)
+		if start%(largeCodebookLoadBatch*10) == 0 {
+			log.Printf("loadLargeCodebookDocs: loaded %v/%v docs", start+len(kvs), numDocs)
+		}
+	}
+	return queryVec
+}
+
+// codebookFiles returns the codebook files under indexDir.
+func codebookFiles(indexDir string, t *testing.T) map[string]os.FileInfo {
+	files := make(map[string]os.FileInfo)
+	codebookDir := filepath.Join(indexDir, tc.CODEBOOK_DIR)
+	err := filepath.Walk(codebookDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			files[path] = info
+		}
+		return nil
+	})
+	FailTestIfError(err, "Error walking codebook directory", t)
+	return files
+}
+
+// scanLargeCodebookIndex runs an ANN query and returns the ids in result order.
+func scanLargeCodebookIndex(bucketName, indexName string, queryVec []int, t *testing.T) []string {
+	var sb strings.Builder
+	for i, v := range queryVec {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		sb.WriteString(strconv.Itoa(v))
+	}
+	stmt := fmt.Sprintf("SELECT meta().id AS id FROM `%v` USE INDEX (%v USING GSI) "+
+		"ORDER BY APPROX_VECTOR_DISTANCE(vec, [%v], \"L2_SQUARED\", 10) LIMIT 10",
+		bucketName, indexName, sb.String())
+
+	res, err := execN1QL(bucketName, stmt)
+	FailTestIfError(err, "Error in ANN scan on "+indexName, t)
+
+	ids := make([]string, 0, len(res))
+	for _, r := range res {
+		row, ok := r.(map[string]interface{})
+		if !ok {
+			t.Fatalf("unexpected scan row: %v", r)
+		}
+		ids = append(ids, fmt.Sprintf("%v", row["id"]))
+	}
+	if len(ids) == 0 {
+		t.Fatalf("ANN scan on %v returned no rows", indexName)
+	}
+	return ids
+}
+
+// setupLargeCodebookBucket recreates bucketName with room for the large
+// codebook docs, loads them, and returns the query vector. The returned func
+// drops indexes and restores the bucket.
+func setupLargeCodebookBucket(bucketName string, t *testing.T) ([]int, func()) {
+	kvutility.DeleteBucket(bucketName, "", clusterconfig.Username, clusterconfig.Password, kvaddress)
+	kvutility.CreateBucket(bucketName, "sasl", "", clusterconfig.Username, clusterconfig.Password, kvaddress, "512", "")
+	time.Sleep(2 * time.Second)
+
+	cleanup := func() {
+		secondaryindex.DropAllSecondaryIndexes(indexManagementAddress)
+		kvutility.DeleteBucket(bucketName, "", clusterconfig.Username, clusterconfig.Password, kvaddress)
+		kvutility.CreateBucket(bucketName, "sasl", "", clusterconfig.Username, clusterconfig.Password, kvaddress, "256", "")
+		time.Sleep(2 * time.Second)
+	}
+
+	return loadLargeCodebookDocs(bucketName, largeCodebookNumDocs, largeCodebookDim), cleanup
+}
+
+// disableLargeCodebookScanThrottle turns off vector scan throttling and
+// returns a func restoring it. Right after a large codebook build the node
+// resident ratio is 0 and RSS is high, so the scan admission controller
+// throttles vector scans until the N1QL scan times out.
+func disableLargeCodebookScanThrottle(t *testing.T) func() {
+	const setting = "indexer.scan.vector.throttle.minRRThreshold"
+	err := secondaryindex.ChangeIndexerSettings(setting, float64(0), clusterconfig.Username, clusterconfig.Password, kvaddress)
+	FailTestIfError(err, "Error in ChangeIndexerSettings "+setting, t)
+	return func() {
+		secondaryindex.ChangeIndexerSettings(setting, float64(5), clusterconfig.Username, clusterconfig.Password, kvaddress)
+	}
+}
+
+// enableLargeCodebookBucketEncryption adds a bucket encryption key and makes
+// it the bucket's active key. It returns the key id for cleanup.
+func enableLargeCodebookBucketEncryption(bucketName string, nodeKv, nodeIndex int, t *testing.T) string {
+	addBucketEncryptionKey(nodeKv, bucketName, "key1_large_cb", 30)
+	resp, err := getAllEncryptionKeys(nodeIndex)
+	FailTestIfError(err, "Error in getAllEncryptionKeys", t)
+
+	keyId := 0
+	for _, keymap := range resp {
+		usageIfc, ok := keymap["usage"].([]interface{})
+		if !ok {
+			t.Fatalf("Failed to get usage: %v", keymap["usage"])
+		}
+		var usage []string
+		for _, u := range usageIfc {
+			if str, ok := u.(string); ok {
+				usage = append(usage, str)
+			}
+		}
+		if hasBucketEncryptionUsage(bucketName, usage) {
+			keyId = max(keyId, int(math.Round(keymap["id"].(float64))))
+		}
+	}
+	keyIdStr := strconv.Itoa(keyId)
+	err = updateBucketEncryptionKey(bucketName, nodeIndex, keyIdStr)
+	FailTestIfError(err, "Error in updateBucketEncryptionKey", t)
+	time.Sleep(10 * time.Second) // wait for key update
+	return keyIdStr
+}
+
+// disableLargeCodebookBucketEncryption turns bucket encryption off and drops
+// the DEKs so existing files, including the codebook, are rewritten as
+// plaintext.
+func disableLargeCodebookBucketEncryption(bucketName string, nodeKv, nodeIndex int, t *testing.T) {
+	err := updateBucketEncryptionKey(bucketName, nodeIndex, "-1")
+	FailTestIfError(err, "Error in updateBucketEncryptionKey", t)
+	time.Sleep(10 * time.Second) // wait for key update
+
+	err = dropEncryptionAtRestDeks(bucketName, nodeKv)
+	FailTestIfError(err, "Error in dropEncryptionAtRestDeks", t)
+}
+
+// largeCodebookIndex is one of the indexes built over the large codebook docs.
+// Composite (plasma) and bhive indexes keep their codebooks in separate slice
+// code paths, so both are exercised.
+type largeCodebookIndex struct {
+	name  string
+	bhive bool
+	// dir is the index slice directory holding the codebook directory:
+	// <storage_dir>/<bucketUUID>_<instId>_0.index for composite indexes and
+	// <storage_dir>/@bhive/<bucketUUID>_<instId>_0.index for bhive indexes.
+	dir string
+	// baseline is the ANN scan result recorded after the index is built.
+	baseline []string
+}
+
+// newLargeCodebookIndexes returns the indexes the large codebook tests build.
+// A bhive index ({name: prefix + "_bhive", bhive: true}) is left out: on a
+// drop key, bhive slices return ErrRetryDropKey until up to max_disksnaps+2
+// recovery points are created, and storage manager re-encrypts or decrypts
+// codebooks only after that wait. Each recovery point takes minutes, so force
+// encryption/decryption of every codebook in the bucket exceeds
+// codebookEncryptionTimeout.
+func newLargeCodebookIndexes(prefix string) []*largeCodebookIndex {
+	return []*largeCodebookIndex{
+		{name: prefix + "_composite", bhive: false},
+	}
+}
+
+// buildLargeCodebookIndexes creates every index deferred, builds them with a
+// single BUILD INDEX so they share one stream and one training sample, checks
+// that each training skipped clustering, and records each index's directory.
+func buildLargeCodebookIndexes(bucketName string, idxs []*largeCodebookIndex, nodeIndex int, t *testing.T) {
+	node := clusterconfig.Nodes[nodeIndex]
+	names := make([]string, 0, len(idxs))
+	for _, idx := range idxs {
+		create := "CREATE INDEX"
+		if idx.bhive {
+			create = "CREATE VECTOR INDEX"
+		}
+		stmt := fmt.Sprintf("%v %v ON `%v`(vec VECTOR) WITH { \"dimension\":%v, "+
+			"\"description\": \"IVF%v,SQ8\", \"similarity\":\"L2_SQUARED\", \"train_list\":%v, "+
+			"\"nodes\":[\"%v\"], \"defer_build\":true};",
+			create, idx.name, bucketName, largeCodebookDim, largeCodebookNlist, largeCodebookNlist, node)
+		_, err := execN1QL(bucketName, stmt)
+		FailTestIfError(err, "Error in creating "+idx.name, t)
+		names = append(names, idx.name)
+	}
+
+	// Trainings are serialised by indexer.vector.max_parallel_training, so
+	// allow for one training per index.
+	buildStart := time.Now()
+	err := secondaryindex.BuildIndexes2(names, bucketName, c.DEFAULT_SCOPE, c.DEFAULT_COLLECTION,
+		indexManagementAddress, defaultIndexActiveTimeout*4*int64(len(idxs)))
+	FailTestIfError(err, fmt.Sprintf("Error in building %v", names), t)
+	log.Printf("%v built in %v", names, time.Since(buildStart))
+
+	storageDir := getIndexStorageDirOnNode(node, t)
+	bucketUUID, err := c.GetBucketUUID(kvaddress, bucketName)
+	FailTestIfError(err, "failed to get bucket UUID", t)
+	hosts, err := secondaryindex.GetIndexerNodesHttpAddresses(indexManagementAddress)
+	FailTestIfError(err, "Error in GetIndexerNodesHttpAddresses", t)
+
+	for _, idx := range idxs {
+		stats := secondaryindex.GetIndexStats(idx.name, bucketName, clusterconfig.Username, clusterconfig.Password, kvaddress)
+		trainDur, ok := stats[bucketName+":"+idx.name+":codebook_train_duration"].(float64)
+		if !ok {
+			t.Fatalf("codebook_train_duration stat not found for %v: %v", idx.name, stats)
+		}
+		log.Printf("%v codebook_train_duration: %v", idx.name, time.Duration(trainDur))
+		if time.Duration(trainDur) > 30*time.Minute {
+			t.Fatalf("%v codebook training took %v; expected train_list == nlist to skip clustering",
+				idx.name, time.Duration(trainDur))
+		}
+
+		var instIds []c.IndexInstId
+		for _, host := range hosts {
+			if instIds, err = tc.GetIndexInstIds(host, clusterconfig.Username, clusterconfig.Password,
+				idx.name, bucketName, c.DEFAULT_SCOPE, c.DEFAULT_COLLECTION); err == nil {
+				break
+			}
+		}
+		FailTestIfError(err, "Error in GetIndexInstIds for "+idx.name, t)
+		// bhive slices live under <storage_dir>/@bhive
+		sliceBaseDir := storageDir
+		if idx.bhive {
+			sliceBaseDir = filepath.Join(storageDir, c.BHIVE_DIR_PREFIX)
+		}
+		idx.dir, err = tc.GetIndexSlicePath2(bucketUUID, instIds[0], sliceBaseDir, 0)
+		FailTestIfError(err, "Failed to get index directory for "+idx.name, t)
+		log.Printf("%v index directory: %v", idx.name, idx.dir)
+	}
+}
+
+// bucketEncryptionKeyInUse returns the non-empty bucket key id the index node
+// reports in use.
+func bucketEncryptionKeyInUse(bucketName string, nodeIndex int, t *testing.T) string {
+	bucketUUID, err := c.GetBucketUUID(kvaddress, bucketName)
+	FailTestIfError(err, "failed to get bucket UUID", t)
+	ekeyIds, err := getInUseKeyIds(nodeIndex, "service_bucket", bucketUUID)
+	FailTestIfError(err, "failed to get in use key ids", t)
+	ekeyId, err := filterNonEmptyKeyId(ekeyIds)
+	FailTestIfError(err, "failed to filter non empty key id", t)
+	return ekeyId
+}
+
+// waitForLargeCodebooksEncrypted waits for every index's codebook to be
+// encrypted with keyId.
+func waitForLargeCodebooksEncrypted(idxs []*largeCodebookIndex, keyId, stage string, t *testing.T) {
+	for _, idx := range idxs {
+		err := waitForCodebookEncryption(idx.dir, keyId)
+		FailTestIfError(err, fmt.Sprintf("[%v] %v codebook not encrypted", stage, idx.name), t)
+	}
+}
+
+// waitForLargeCodebooksPlaintext waits for every index's codebook to be
+// plaintext.
+func waitForLargeCodebooksPlaintext(idxs []*largeCodebookIndex, stage string, t *testing.T) {
+	for _, idx := range idxs {
+		err := waitForCodebookDecryption(idx.dir)
+		FailTestIfError(err, fmt.Sprintf("[%v] %v codebook not plaintext", stage, idx.name), t)
+	}
+}
+
+// largeCodebookBhiveDropKeyTimeout bounds how long a bhive codebook may take
+// to follow a dropped key. Bhive slices return ErrRetryDropKey until up to
+// max_disksnaps+2 recovery points are created after the drop, and storage
+// manager rewrites codebooks only after that wait.
+const largeCodebookBhiveDropKeyTimeout = 45 * time.Minute
+
+// largeCodebookBhiveDropKeyPoll is the gap between two checks while waiting
+// for largeCodebookBhiveDropKeyTimeout, kept long to limit check logging.
+const largeCodebookBhiveDropKeyPoll = 30 * time.Second
+
+// waitForLargeCodebooksPlaintextWithin waits up to timeout for every index's
+// codebook to be plaintext.
+func waitForLargeCodebooksPlaintextWithin(idxs []*largeCodebookIndex, timeout, poll time.Duration,
+	stage string, t *testing.T) {
+	start := time.Now()
+	for _, idx := range idxs {
+		for {
+			err := verifyCodebookDecryption(idx.dir)
+			if err == nil {
+				break
+			}
+			if time.Since(start) > timeout {
+				FailTestIfError(err, fmt.Sprintf("[%v] %v codebook not plaintext after %v",
+					stage, idx.name, timeout), t)
+			}
+			time.Sleep(poll)
+		}
+	}
+	log.Printf("[%v] codebooks plaintext after %v", stage, time.Since(start))
+}
+
+// largeCodebookFilesAtLeastMinSize returns the codebook files of all indexes,
+// failing if an index has none or any is smaller than largeCodebookMinSize.
+func largeCodebookFilesAtLeastMinSize(idxs []*largeCodebookIndex, stage string, t *testing.T) map[string]os.FileInfo {
+	all := make(map[string]os.FileInfo)
+	for _, idx := range idxs {
+		files := codebookFiles(idx.dir, t)
+		if len(files) == 0 {
+			t.Fatalf("[%v] no codebook files for %v under %v", stage, idx.name, idx.dir)
+		}
+		for path, info := range files {
+			log.Printf("[%v] %v codebook %v size %v", stage, idx.name, path, info.Size())
+			if info.Size() < largeCodebookMinSize {
+				t.Fatalf("[%v] %v codebook %v size %v < %v", stage, idx.name, path, info.Size(), largeCodebookMinSize)
+			}
+			all[path] = info
+		}
+	}
+	return all
+}
+
+// allLargeCodebookFiles returns the codebook files of all indexes.
+func allLargeCodebookFiles(idxs []*largeCodebookIndex, t *testing.T) map[string]os.FileInfo {
+	all := make(map[string]os.FileInfo)
+	for _, idx := range idxs {
+		for path, info := range codebookFiles(idx.dir, t) {
+			all[path] = info
+		}
+	}
+	return all
+}
+
+// compareLargeCodebookSizes fails if a codebook in want is missing from got
+// or its size fails cmp. desc describes the expected relation for errors.
+func compareLargeCodebookSizes(want, got map[string]os.FileInfo, cmp func(got, want int64) bool,
+	desc, stage string, t *testing.T) {
+	for path, wi := range want {
+		gi, ok := got[path]
+		if !ok {
+			t.Fatalf("[%v] codebook %v missing; files: %v", stage, path, got)
+		}
+		log.Printf("[%v] codebook %v size %v (reference %v)", stage, path, gi.Size(), wi.Size())
+		if !cmp(gi.Size(), wi.Size()) {
+			t.Fatalf("[%v] codebook %v size %v, want %v %v", stage, path, gi.Size(), desc, wi.Size())
+		}
+	}
+	verifyNoStaleDecryptedCodebook(got, stage, t)
+}
+
+func sizeEqual(got, want int64) bool  { return got == want }
+func sizeAtMost(got, want int64) bool { return got <= want }
+
+// restartIndexerAndWaitReady crashes the indexer on nodeIndex and waits for
+// every index to be Ready again.
+func restartIndexerAndWaitReady(bucketName string, idxs []*largeCodebookIndex, nodeIndex int, t *testing.T) {
+	triggerIndexerCrash(nodeIndex)
+	time.Sleep(15 * time.Second)
+	secondaryindex.WaitForIndexerActive(clusterconfig.Username, clusterconfig.Password, kvaddress)
+
+	// Not waitForIndexStatuses: it only returns on its timeout.
+	pending := make(map[string]bool, len(idxs))
+	for _, idx := range idxs {
+		pending[idx.name] = true
+	}
+	deadline := time.Now().Add(time.Duration(3*len(idxs)) * time.Minute)
+	for len(pending) > 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("indexes %v not Ready after indexer restart", pending)
+		}
+		status, err := secondaryindex.GetIndexStatus(clusterconfig.Username, clusterconfig.Password, kvaddress)
+		if err == nil && status != nil {
+			indexes, _ := status["indexes"].([]interface{})
+			for _, e := range indexes {
+				entry, ok := e.(map[string]interface{})
+				if !ok || entry["bucket"] != bucketName || entry["scope"] != c.DEFAULT_SCOPE ||
+					entry["collection"] != c.DEFAULT_COLLECTION {
+					continue
+				}
+				name, _ := entry["index"].(string)
+				if pending[name] && strings.EqualFold(fmt.Sprintf("%v", entry["status"]), "Ready") {
+					log.Printf("%v is Ready after indexer restart", name)
+					delete(pending, name)
+				}
+			}
+		}
+		time.Sleep(1 * time.Second)
+	}
+}
+
+// verifyCodebookFilesUnchanged fails if any codebook in before was removed,
+// resized or rewritten, or if a stale decrypted copy is left behind.
+func verifyCodebookFilesUnchanged(idxs []*largeCodebookIndex, before map[string]os.FileInfo, stage string, t *testing.T) {
+	after := allLargeCodebookFiles(idxs, t)
+	for path, info := range before {
+		ai, ok := after[path]
+		if !ok {
+			t.Fatalf("[%v] codebook %v missing; files: %v", stage, path, after)
+		}
+		if ai.Size() != info.Size() || !ai.ModTime().Equal(info.ModTime()) {
+			t.Fatalf("[%v] codebook %v rewritten: size %v->%v mtime %v->%v",
+				stage, path, info.Size(), ai.Size(), info.ModTime(), ai.ModTime())
+		}
+	}
+	verifyNoStaleDecryptedCodebook(after, stage, t)
+}
+
+func verifyNoStaleDecryptedCodebook(files map[string]os.FileInfo, stage string, t *testing.T) {
+	for path := range files {
+		if strings.HasSuffix(path, ".decrypt") {
+			t.Fatalf("[%v] stale decrypted codebook left: %v", stage, path)
+		}
+	}
+}
+
+// recordLargeCodebookBaselines scans every index and records the results as
+// the baseline later scans must match.
+func recordLargeCodebookBaselines(bucketName string, idxs []*largeCodebookIndex, queryVec []int, t *testing.T) {
+	for _, idx := range idxs {
+		idx.baseline = scanLargeCodebookIndex(bucketName, idx.name, queryVec, t)
+		log.Printf("[create] %v scan: %v", idx.name, idx.baseline)
+	}
+}
+
+// verifyLargeCodebookScans fails if any index's ANN scan differs from its
+// baseline.
+func verifyLargeCodebookScans(bucketName string, idxs []*largeCodebookIndex, queryVec []int, stage string, t *testing.T) {
+	for _, idx := range idxs {
+		got := scanLargeCodebookIndex(bucketName, idx.name, queryVec, t)
+		log.Printf("[%v] %v scan: %v", stage, idx.name, got)
+		if strings.Join(got, ",") != strings.Join(idx.baseline, ",") {
+			t.Fatalf("[%v] %v scan results differ: want %v got %v", stage, idx.name, idx.baseline, got)
+		}
+	}
+}
+
+// TestPlasmaLargeCodebookForceEncryptRecovery builds a composite vector index whose
+// codebook is ~200MiB with k-means clustering skipped, then takes the codebook
+// through force encryption, an indexer restart and force decryption. See
+// newLargeCodebookIndexes for why bhive is not covered.
+//
+// Training is cheap because train_list == nlist: the sampler returns exactly
+// train_list vectors and the codebook adds them directly as centroids, so
+// k-means clustering is skipped. All indexes are built by one BUILD INDEX,
+// so they share one stream and one training sample.
+// Steps:
+//  1. Load 20K docs with 4096-dim vectors into an unencrypted bucket
+//  2. Create a composite IVF9728,SQ8 index with train_list 9728 and
+//     build it
+//  3. Verify training was fast and each codebook is plaintext and >= 152MiB;
+//     scan each index and record results
+//  4. Enable bucket encryption and force encryption; verify each codebook is
+//     encrypted with the bucket key
+//  5. Restart indexer; verify each encrypted codebook is recovered (not
+//     rewritten) and each scan returns the same results
+//  6. Disable encryption and force decryption (drop DEKs); verify each
+//     codebook is plaintext again with the same size on disk as at step 3,
+//     and each scan returns the same results
+func TestPlasmaLargeCodebookForceEncryptRecovery(t *testing.T) {
+	skipIfNotPlasma(t)
+
+	bucketName := "default"
+	nodeKv := 0
+	nodeIndex := 1
+	idxs := newLargeCodebookIndexes("idx_large_cb")
+
+	queryVec, cleanup := setupLargeCodebookBucket(bucketName, t)
+	defer cleanup()
+	defer disableLargeCodebookScanThrottle(t)()
+
+	// Create and build the indexes without encryption
+	buildLargeCodebookIndexes(bucketName, idxs, nodeIndex, t)
+
+	waitForLargeCodebooksPlaintext(idxs, "create", t)
+	plain := largeCodebookFilesAtLeastMinSize(idxs, "create", t)
+	recordLargeCodebookBaselines(bucketName, idxs, queryVec, t)
+
+	// Enable bucket encryption and force existing files to be encrypted
+	keyIdStr := enableLargeCodebookBucketEncryption(bucketName, nodeKv, nodeIndex, t)
+	// Runs before the bucket cleanup (defers are LIFO)
+	defer func() {
+		updateBucketEncryptionKey(bucketName, nodeIndex, "-1")
+		deleteBucketEncryptionKey(nodeIndex, keyIdStr)
+	}()
+
+	err := forceEncryptionAtRest(bucketName, nodeKv)
+	FailTestIfError(err, "Error in forceEncryptionAtRest", t)
+
+	ekeyId := bucketEncryptionKeyInUse(bucketName, nodeIndex, t)
+	waitForLargeCodebooksEncrypted(idxs, ekeyId, "force encrypt", t)
+	encrypted := largeCodebookFilesAtLeastMinSize(idxs, "force encrypt", t)
+
+	// Restart indexer: the encrypted codebooks must be recovered from disk
+	restartIndexerAndWaitReady(bucketName, idxs, nodeIndex, t)
+
+	verifyCodebookFilesUnchanged(idxs, encrypted, "restart", t)
+	waitForLargeCodebooksEncrypted(idxs, ekeyId, "restart", t)
+	verifyLargeCodebookScans(bucketName, idxs, queryVec, "restart", t)
+
+	// Disable encryption and force existing files to be decrypted
+	disableLargeCodebookBucketEncryption(bucketName, nodeKv, nodeIndex, t)
+
+	waitForLargeCodebooksPlaintext(idxs, "force decrypt", t)
+
+	// The decrypted codebooks must match the size they had before encryption
+	decrypted := largeCodebookFilesAtLeastMinSize(idxs, "force decrypt", t)
+	compareLargeCodebookSizes(plain, decrypted, sizeEqual, "plaintext size", "force decrypt", t)
+
+	verifyLargeCodebookScans(bucketName, idxs, queryVec, "force decrypt", t)
+}
+
+// TestPlasmaLargeCodebookForceDecryptRecovery builds the same ~200MiB composite
+// codebook with bucket encryption enabled from the start, then force decrypts
+// and re-encrypts it, restarting the indexer after each.
+// Steps:
+//  1. Load 20K docs with 4096-dim vectors and enable bucket encryption
+//  2. Create a composite IVF9728,SQ8 index with train_list 9728 and
+//     build it
+//  3. Verify each codebook is encrypted with the bucket key and >= 152MiB;
+//     scan each index and record results
+//  4. Disable encryption and force decryption (drop DEKs); verify each
+//     codebook is plaintext, >= 152MiB and no larger than its encrypted file,
+//     and each scan returns the same results
+//  5. Restart indexer; verify each plaintext codebook is recovered (not
+//     rewritten), keeps its size, and each scan returns the same results
+//  6. Re-enable encryption and force encryption; verify each codebook is
+//     encrypted again with the same size as at step 3, and each scan returns
+//     the same results
+//  7. Restart indexer; verify each re-encrypted codebook is recovered (not
+//     rewritten), keeps its key and size, and each scan returns the same
+//     results
+func TestPlasmaLargeCodebookForceDecryptRecovery(t *testing.T) {
+	skipIfNotPlasma(t)
+
+	bucketName := "default"
+	nodeKv := 0
+	nodeIndex := 1
+	idxs := newLargeCodebookIndexes("idx_large_cb_decr")
+
+	queryVec, cleanup := setupLargeCodebookBucket(bucketName, t)
+	defer cleanup()
+	defer disableLargeCodebookScanThrottle(t)()
+
+	// Enable bucket encryption before the indexes are created
+	keyIdStr := enableLargeCodebookBucketEncryption(bucketName, nodeKv, nodeIndex, t)
+	// Runs before the bucket cleanup (defers are LIFO)
+	defer func() {
+		updateBucketEncryptionKey(bucketName, nodeIndex, "-1")
+		deleteBucketEncryptionKey(nodeIndex, keyIdStr)
+	}()
+
+	// Create and build the indexes; the codebooks are written encrypted
+	buildLargeCodebookIndexes(bucketName, idxs, nodeIndex, t)
+
+	ekeyId := bucketEncryptionKeyInUse(bucketName, nodeIndex, t)
+	waitForLargeCodebooksEncrypted(idxs, ekeyId, "create", t)
+	encrypted := largeCodebookFilesAtLeastMinSize(idxs, "create", t)
+	recordLargeCodebookBaselines(bucketName, idxs, queryVec, t)
+
+	// Disable encryption and force existing files to be decrypted
+	disableLargeCodebookBucketEncryption(bucketName, nodeKv, nodeIndex, t)
+
+	waitForLargeCodebooksPlaintext(idxs, "force decrypt", t)
+
+	// Encryption only adds a header and per-block nonce/tag, so a plaintext
+	// codebook must not be larger than its encrypted one.
+	decrypted := largeCodebookFilesAtLeastMinSize(idxs, "force decrypt", t)
+	compareLargeCodebookSizes(encrypted, decrypted, sizeAtMost, "at most encrypted size", "force decrypt", t)
+
+	verifyLargeCodebookScans(bucketName, idxs, queryVec, "force decrypt", t)
+
+	// Restart indexer: the plaintext codebooks must be recovered from disk
+	restartIndexerAndWaitReady(bucketName, idxs, nodeIndex, t)
+
+	verifyCodebookFilesUnchanged(idxs, decrypted, "restart", t)
+	waitForLargeCodebooksPlaintext(idxs, "restart", t)
+	largeCodebookFilesAtLeastMinSize(idxs, "restart", t)
+	verifyLargeCodebookScans(bucketName, idxs, queryVec, "restart", t)
+
+	// Re-enable encryption with the same key and force existing files to be
+	// encrypted again
+	err := updateBucketEncryptionKey(bucketName, nodeIndex, keyIdStr)
+	FailTestIfError(err, "Error in updateBucketEncryptionKey", t)
+	time.Sleep(10 * time.Second) // wait for key update
+
+	err = forceEncryptionAtRest(bucketName, nodeKv)
+	FailTestIfError(err, "Error in forceEncryptionAtRest", t)
+
+	ekeyId2 := bucketEncryptionKeyInUse(bucketName, nodeIndex, t)
+	waitForLargeCodebooksEncrypted(idxs, ekeyId2, "force re-encrypt", t)
+
+	// Same plaintext and chunking as at create, so each re-encrypted codebook
+	// must have the same size on disk as when it was first encrypted.
+	reencrypted := largeCodebookFilesAtLeastMinSize(idxs, "force re-encrypt", t)
+	compareLargeCodebookSizes(encrypted, reencrypted, sizeEqual, "size encrypted at create", "force re-encrypt", t)
+
+	verifyLargeCodebookScans(bucketName, idxs, queryVec, "force re-encrypt", t)
+
+	// Restart indexer: the re-encrypted codebooks must be recovered from disk
+	restartIndexerAndWaitReady(bucketName, idxs, nodeIndex, t)
+
+	verifyCodebookFilesUnchanged(idxs, reencrypted, "re-encrypt restart", t)
+	waitForLargeCodebooksEncrypted(idxs, ekeyId2, "re-encrypt restart", t)
+	largeCodebookFilesAtLeastMinSize(idxs, "re-encrypt restart", t)
+	verifyLargeCodebookScans(bucketName, idxs, queryVec, "re-encrypt restart", t)
+}
+
+// TestLargeCodebookBhiveRecovery covers the bhive codebook paths that decrypt
+// a ~200MiB codebook: recovery of an encrypted codebook on indexer restart
+// (bhiveSlice.recoverCodebook) and force decryption on a dropped key
+// (bhiveSlice.DropCodebookEncryptionKey).
+//
+// It is separate from the composite tests because force encryption or
+// decryption of a bhive codebook waits for up to max_disksnaps+2 recovery
+// points after the key drop (see largeCodebookBhiveDropKeyTimeout). The
+// codebook is created encrypted, so only the force decryption pays that wait.
+// Steps:
+//  1. Load 20K docs with 4096-dim vectors and enable bucket encryption
+//  2. Create and build a bhive IVF9728,SQ8 index with train_list 9728
+//  3. Verify the codebook is encrypted with the bucket key and >= 152MiB;
+//     scan and record results
+//  4. Restart indexer; verify the encrypted codebook is recovered (not
+//     rewritten) and the scan returns the same results
+//  5. Disable encryption and force decryption (drop DEKs); verify the
+//     codebook is plaintext, >= 152MiB and no larger than the encrypted file,
+//     and the scan returns the same results
+//  6. Restart indexer; verify the plaintext codebook is recovered (not
+//     rewritten) and the scan returns the same results
+func TestLargeCodebookBhiveRecovery(t *testing.T) {
+	skipIfNotPlasma(t)
+
+	bucketName := "default"
+	nodeKv := 0
+	nodeIndex := 1
+	idxs := []*largeCodebookIndex{{name: "idx_large_cb_bhive", bhive: true}}
+
+	queryVec, cleanup := setupLargeCodebookBucket(bucketName, t)
+	defer cleanup()
+	defer disableLargeCodebookScanThrottle(t)()
+
+	// Change these intervals for this test only, and restore their previous
+	// values on exit. forceCommitInterval (default 5 minutes) bounds how often
+	// a keyspace with no mutations gets the recovery points the bhive drop key
+	// waits for; 2 minutes is the lowest value the indexer accepts.
+	hosts, err := secondaryindex.GetIndexerNodesHttpAddresses(indexManagementAddress)
+	FailTestIfError(err, "Error in GetIndexerNodesHttpAddresses", t)
+	for _, s := range []struct {
+		name  string
+		value float64
+	}{
+		{"indexer.settings.persisted_snapshot.moi.interval", 60000},
+		{"indexer.timekeeper.forceCommitInterval", 120000}, // MIN_FORCE_COMMIT_INTERVAL
+	} {
+		prev, err := tc.GetIndexerSetting(hosts[0], s.name, clusterconfig.Username, clusterconfig.Password)
+		FailTestIfError(err, "Error in GetIndexerSetting "+s.name, t)
+		err = secondaryindex.ChangeIndexerSettings(s.name, s.value, clusterconfig.Username, clusterconfig.Password, kvaddress)
+		FailTestIfError(err, "Error in ChangeIndexerSettings "+s.name, t)
+		defer secondaryindex.ChangeIndexerSettings(s.name, prev, clusterconfig.Username, clusterconfig.Password, kvaddress)
+
+		// The indexer rejects an out-of-range value without failing the request
+		var got interface{}
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Second) {
+			got, err = tc.GetIndexerSetting(hosts[0], s.name, clusterconfig.Username, clusterconfig.Password)
+			FailTestIfError(err, "Error in GetIndexerSetting "+s.name, t)
+			if fmt.Sprintf("%v", got) == fmt.Sprintf("%v", s.value) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("indexer setting %v is %v after setting it to %v", s.name, got, s.value)
+			}
+		}
+	}
+
+	// Enable bucket encryption before the index is created
+	keyIdStr := enableLargeCodebookBucketEncryption(bucketName, nodeKv, nodeIndex, t)
+	// Runs before the bucket cleanup (defers are LIFO)
+	defer func() {
+		updateBucketEncryptionKey(bucketName, nodeIndex, "-1")
+		deleteBucketEncryptionKey(nodeIndex, keyIdStr)
+	}()
+
+	// Create and build the index; the codebook is written encrypted
+	buildLargeCodebookIndexes(bucketName, idxs, nodeIndex, t)
+
+	ekeyId := bucketEncryptionKeyInUse(bucketName, nodeIndex, t)
+	waitForLargeCodebooksEncrypted(idxs, ekeyId, "create", t)
+	encrypted := largeCodebookFilesAtLeastMinSize(idxs, "create", t)
+	recordLargeCodebookBaselines(bucketName, idxs, queryVec, t)
+
+	// Restart indexer: bhiveSlice.recoverCodebook decrypts the codebook
+	restartIndexerAndWaitReady(bucketName, idxs, nodeIndex, t)
+
+	verifyCodebookFilesUnchanged(idxs, encrypted, "restart encrypted", t)
+	waitForLargeCodebooksEncrypted(idxs, ekeyId, "restart encrypted", t)
+	verifyLargeCodebookScans(bucketName, idxs, queryVec, "restart encrypted", t)
+
+	// Disable encryption and force decryption:
+	// bhiveSlice.DropCodebookEncryptionKey decrypts the codebook
+	disableLargeCodebookBucketEncryption(bucketName, nodeKv, nodeIndex, t)
+
+	waitForLargeCodebooksPlaintextWithin(idxs, largeCodebookBhiveDropKeyTimeout,
+		largeCodebookBhiveDropKeyPoll, "force decrypt", t)
+
+	// Encryption only adds a header and per-block nonce/tag, so the plaintext
+	// codebook must not be larger than the encrypted one.
+	decrypted := largeCodebookFilesAtLeastMinSize(idxs, "force decrypt", t)
+	compareLargeCodebookSizes(encrypted, decrypted, sizeAtMost, "at most encrypted size", "force decrypt", t)
+
+	verifyLargeCodebookScans(bucketName, idxs, queryVec, "force decrypt", t)
+
+	// Restart indexer: the plaintext codebook must be recovered from disk
+	restartIndexerAndWaitReady(bucketName, idxs, nodeIndex, t)
+
+	verifyCodebookFilesUnchanged(idxs, decrypted, "restart plaintext", t)
+	waitForLargeCodebooksPlaintext(idxs, "restart plaintext", t)
+	largeCodebookFilesAtLeastMinSize(idxs, "restart plaintext", t)
+	verifyLargeCodebookScans(bucketName, idxs, queryVec, "restart plaintext", t)
+}
+
+// TestPlasmaLargeCodebookRotationRecovery covers re-encryption of a ~200MiB
+// composite codebook with a new key (ReencryptFileByChunk in
+// plasmaSlice.DropCodebookEncryptionKey).
+//
+// Dropping DEKs while encryption stays enabled makes ns_server treat the
+// active DEK as expired: it creates a new active DEK and drops the old one,
+// so the codebook, encrypted with a dropped key while another is active, is
+// re-encrypted.
+// Steps:
+//  1. Load 20K docs with 4096-dim vectors and enable bucket encryption
+//  2. Create and build a composite IVF9728,SQ8 index with train_list 9728
+//  3. Verify the codebook is encrypted with key A and >= 152MiB; scan and
+//     record results
+//  4. Drop DEKs with encryption enabled; verify the codebook is re-encrypted
+//     with a new key B, keeps its size, and the scan returns the same results
+//  5. Restart indexer; verify the codebook is recovered (not rewritten),
+//     keeps key B and its size, and the scan returns the same results
+func TestPlasmaLargeCodebookRotationRecovery(t *testing.T) {
+	skipIfNotPlasma(t)
+
+	bucketName := "default"
+	nodeKv := 0
+	nodeIndex := 1
+	idxs := newLargeCodebookIndexes("idx_large_cb_rot")
+
+	queryVec, cleanup := setupLargeCodebookBucket(bucketName, t)
+	defer cleanup()
+	defer disableLargeCodebookScanThrottle(t)()
+
+	// Enable bucket encryption before the index is created
+	keyIdStr := enableLargeCodebookBucketEncryption(bucketName, nodeKv, nodeIndex, t)
+	// Runs before the bucket cleanup (defers are LIFO)
+	defer func() {
+		updateBucketEncryptionKey(bucketName, nodeIndex, "-1")
+		deleteBucketEncryptionKey(nodeIndex, keyIdStr)
+	}()
+
+	// Create and build the index; the codebook is written encrypted with key A
+	buildLargeCodebookIndexes(bucketName, idxs, nodeIndex, t)
+
+	ekeyIdA := bucketEncryptionKeyInUse(bucketName, nodeIndex, t)
+	waitForLargeCodebooksEncrypted(idxs, ekeyIdA, "create", t)
+	encryptedA := largeCodebookFilesAtLeastMinSize(idxs, "create", t)
+	recordLargeCodebookBaselines(bucketName, idxs, queryVec, t)
+
+	// Drop DEKs with encryption enabled: key A is dropped and a new key B
+	// becomes active, so the codebook is re-encrypted with key B
+	err := dropEncryptionAtRestDeks(bucketName, nodeKv)
+	FailTestIfError(err, "Error in dropEncryptionAtRestDeks", t)
+
+	bucketUUID, err := c.GetBucketUUID(kvaddress, bucketName)
+	FailTestIfError(err, "failed to get bucket UUID", t)
+	var ekeyIdB string
+	for deadline := time.Now().Add(codebookEncryptionTimeout); ; time.Sleep(codebookEncryptionPoll) {
+		ekeyIds, err := getInUseKeyIds(nodeIndex, "service_bucket", bucketUUID)
+		FailTestIfError(err, "failed to get in use key ids", t)
+		if ekeyIdB, err = filterKeyId(ekeyIds, []string{"", ekeyIdA}); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no new key in use after dropping DEKs; keys in use %v, old key %v", ekeyIds, ekeyIdA)
+		}
+	}
+	log.Printf("[rotate] key %v rotated to %v", ekeyIdA, ekeyIdB)
+
+	waitForLargeCodebooksEncrypted(idxs, ekeyIdB, "rotate", t)
+
+	// Same plaintext and chunking, so the re-encrypted codebook must have the
+	// same size on disk as with key A.
+	encryptedB := largeCodebookFilesAtLeastMinSize(idxs, "rotate", t)
+	compareLargeCodebookSizes(encryptedA, encryptedB, sizeEqual, "size encrypted with old key", "rotate", t)
+
+	verifyLargeCodebookScans(bucketName, idxs, queryVec, "rotate", t)
+
+	// Restart indexer: the codebook encrypted with key B must be recovered
+	restartIndexerAndWaitReady(bucketName, idxs, nodeIndex, t)
+
+	verifyCodebookFilesUnchanged(idxs, encryptedB, "rotate restart", t)
+	waitForLargeCodebooksEncrypted(idxs, ekeyIdB, "rotate restart", t)
+	largeCodebookFilesAtLeastMinSize(idxs, "rotate restart", t)
+	verifyLargeCodebookScans(bucketName, idxs, queryVec, "rotate restart", t)
 }
 
 // This test creates index with encryption disabled & later enabled.
