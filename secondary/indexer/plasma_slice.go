@@ -6706,55 +6706,63 @@ func resizeSparseJLBuf(sparseJLBuf []float32, dimension int, doResize bool) []fl
 	return sparseJLBuf
 }
 
-// removeDecryptedCodebook removes the plaintext copy of an encrypted codebook
-// left by decryptCodebookByChunk, e.g. by a crash before it was removed.
-func removeDecryptedCodebook(codebookFilePath string) {
-	decryptedFile := codebookFilePath + ".decrypt"
-	if err := os.Remove(decryptedFile); err != nil && !os.IsNotExist(err) {
-		logging.Errorf("removeDecryptedCodebook: Error observed while removing decrypted file for path: %v, err: %v", decryptedFile, err)
+// removeStaleCodebookFile removes the .tmp a crash can leave next to the
+// codebook during an interrupted codebook key operation. A removal is logged,
+// as it shows such a crash happened.
+func removeStaleCodebookFile(codebookFilePath string) {
+	f := codebookFilePath + ".tmp"
+	if err := os.Remove(f); err == nil {
+		logging.Infof("removeStaleCodebookFile: Removed stale file %v", f)
+	} else if !os.IsNotExist(err) {
+		logging.Errorf("removeStaleCodebookFile: Error observed while removing file for path: %v, err: %v", f, err)
 	}
 }
 
-// removeStaleCodebookFiles removes the files a crash can leave next to the
-// codebook: its plaintext copy, and the .tmp of an interrupted codebook key
-// operation. A removal is logged, as it shows such a crash happened.
-func removeStaleCodebookFiles(codebookFilePath string) {
-	for _, f := range []string{codebookFilePath + ".decrypt", codebookFilePath + ".tmp"} {
-		if err := os.Remove(f); err == nil {
-			logging.Infof("removeStaleCodebookFiles: Removed stale file %v", f)
-		} else if !os.IsNotExist(err) {
-			logging.Errorf("removeStaleCodebookFiles: Error observed while removing file for path: %v, err: %v", f, err)
-		}
-	}
-}
-
+// decryptCodebookByChunk decrypts a codebook to memory
+// decrypting one encrypted block (codebookChunkSize) at a time
 func decryptCodebookByChunk(newFilePath string, getKeyById func(keyid []byte) []byte, codebookKDFLabelCtx []byte) ([]byte, error) {
-	decryptedFile := newFilePath + ".decrypt"
-	//Store decrypted codebook to content
-	_, err := DecryptFileByChunk(context.Background(), newFilePath, decryptedFile, getKeyById, codebookKDFLabelCtx, nil)
+	fd, err := os.Open(newFilePath)
 	if err != nil {
-		logging.Errorf("decryptCodebookByChunk: Error observed while DecryptFileByChunk for path: %v, err: %v", newFilePath, err)
-		removeDecryptedCodebook(newFilePath)
-		return []byte{}, errCodebookCorrupted
+		logging.Errorf("decryptCodebookByChunk: Error observed while opening path: %v, err: %v", newFilePath, err)
+		return nil, errCodebookCorrupted
 	}
-	content, err := os.ReadFile(decryptedFile)
+	defer fd.Close()
+
+	var content []byte
+	if info, err := fd.Stat(); err == nil {
+		// ciphertext size is an upper bound on plaintext size
+		content = make([]byte, 0, info.Size())
+	} else {
+		logging.Warnf("decryptCodebookByChunk: Error observed while stat for path: %v, err: %v. "+
+			"Decrypting without preallocating buffer", newFilePath, err)
+	}
+
+	rd, err := NewCryptFileReaderWithLabel(fd, getKeyById, codebookKDFLabelCtx, cryptFileWriterReaderBufSz, false, nil)
 	if err != nil {
-		logging.Errorf("decryptCodebookByChunk: Error observed while reading from disk for path: %v, err: %v", decryptedFile, err)
-		removeDecryptedCodebook(newFilePath)
-		return []byte{}, errCodebookCorrupted
+		logging.Errorf("decryptCodebookByChunk: Error observed while NewCryptFileReaderWithLabel for path: %v, err: %v", newFilePath, err)
+		return nil, errCodebookCorrupted
 	}
-	err = os.Remove(decryptedFile)
-	if err != nil {
-		logging.Errorf("decryptCodebookByChunk: Error observed while removing decrypted file for path: %v, err: %v", decryptedFile, err)
-		return []byte{}, err
+	defer rd.Reset()
+
+	for {
+		blk, err := rd.ReadAndDecryptBlock()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			logging.Errorf("decryptCodebookByChunk: Error observed while ReadAndDecryptBlock for path: %v, err: %v", newFilePath, err)
+			return nil, errCodebookCorrupted
+		}
+		// blk is reused by the reader on the next call; copy it out
+		content = append(content, blk...)
 	}
-	return content, err
+	return content, nil
 }
 
 func (mdb *plasmaSlice) recoverCodebook(codebookPath string) error {
 	// Construct codebook path
 	newFilePath := filepath.Join(mdb.storageDir, codebookPath)
-	removeStaleCodebookFiles(newFilePath)
+	removeStaleCodebookFile(newFilePath)
 	_, err := iowrap.Os_Stat(newFilePath)
 	if os.IsNotExist(err) {
 		logging.Warnf("plasmaSlice::recoverCodebook error observed while recovering from codebookPath: %v, err: %v", newFilePath, err)
@@ -6787,7 +6795,6 @@ func (mdb *plasmaSlice) recoverCodebook(codebookPath string) error {
 			return key
 		}
 
-		//Store decrypted codebook to content
 		content, err = decryptCodebookByChunk(newFilePath, getKeyById, codebookKDFLabelCtx)
 		if err != nil {
 			logging.Errorf("plasmaSlice::recoverCodebook: Error observed while decryptCodebookByChunk for path: %v, err: %v", newFilePath, err)
