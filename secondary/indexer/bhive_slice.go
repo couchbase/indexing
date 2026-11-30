@@ -49,6 +49,8 @@ const (
 	SNAPSHOT_META_VERSION_BHIVE_1 = 1
 )
 
+var bhivePersistenceMutex sync.Mutex
+
 ////////////////////////////////////////////////
 // Type Declaration
 ////////////////////////////////////////////////
@@ -165,6 +167,7 @@ type bhiveSlice struct {
 	// snapshot
 	persistorLock     sync.RWMutex
 	isPersistorActive bool
+	persistingOSO     bool // the running persistor's snapshot is DISK_SNAP_OSO
 	stopPersistor     bool
 	persistorQueue    *bhiveSnapshot
 	snapCount         uint64
@@ -642,6 +645,10 @@ func (slice *bhiveSlice) setupBackstoreConfig() bhive.Config {
 // setupEncryptionCallbacks sets the callbacks used by storage to get key data
 // for a keyId. Set for both store open and UpdateConfig, as bhive replaces the
 // config on update and a nil callback disables encryption for it.
+//
+// bhive keeps the config in its shard, which outlives this slice, so the callbacks
+// must not hold the slice: a dropped index's stores and inverted index would stay
+// reachable through them until its shard is destroyed.
 func (slice *bhiveSlice) setupEncryptionCallbacks(cfg *bhive.Config) {
 	// if override is set then leave the get keys as nil
 	if testcode.OverrideShardCompatVersion(0) == 1 {
@@ -650,8 +657,9 @@ func (slice *bhiveSlice) setupEncryptionCallbacks(cfg *bhive.Config) {
 		return
 	}
 
-	cfg.GetKeyById = slice.GetEncryptionKeyByIdCb
-	cfg.GetActiveKeyByPath = slice.GetActiveKeyByPathCb
+	kc := bhiveKeyCallbacks{bucketUUID: slice.idxDefn.BucketUUID, cbs: slice.sliceEncryptionCallbacks}
+	cfg.GetKeyById = kc.GetEncryptionKeyByIdCb
+	cfg.GetActiveKeyByPath = kc.GetActiveKeyByPathCb
 }
 
 func backupCorruptedSlice_Bhive(
@@ -2363,8 +2371,39 @@ func (mdb *bhiveSlice) doPersistSnapshot(s *bhiveSnapshot) {
 
 	mdb.persistorLock.Lock()
 
-	// waitgroup to notify completion of bhive magma and lss vindex checkpoints
-	var chkpWg sync.WaitGroup
+	// This is an interim change to avoid further delays if snapshot is queued.
+	// This should be addressed in a future patch.
+
+	// The flush resumes only after the stores complete the checkpoint for this
+	// snapshot. A snapshot queued behind a running persistor can run only
+	// when that old persistence finishes, which holds the flush for the rest of the
+	// running recovery point, including its wait for bhivePersistenceMutex.
+	// So the snapshot is skipped instead; the next commit persists
+	// the newer data.
+	//
+	// A non-OSO commit behind a running DISK_SNAP_OSO persistor is queued
+	// instead. It is the first recovery point a restart can resume from (e.g.
+	// the build completion snapshot, which timekeeper sends only once), and a
+	// keyspace without new mutations makes no further commit. Skipping it
+	// leaves the OSO recovery point as the latest one, and a restart rolls
+	// the index back to 0 and rebuilds it. This happens once per OSO build.
+	if mdb.isPersistorActive && !(mdb.persistingOSO && !s.info.IsOSOSnap()) {
+		mdb.persistorLock.Unlock()
+		logging.Infof("bhiveSlice Slice Id %v, IndexInstId %v, PartitionId %v Skipping SnapshotId %v ondisk"+
+			" snapshot. A snapshot writer is in progress.", mdb.id, mdb.idxInstId, mdb.idxPartnId, s.id)
+		return
+	}
+
+	// checkpoint counters to notify completion of bhive magma and lss vindex checkpoints
+	// mainIndex
+	chkpPending := int32(1)
+	if mdb.persistFullVector {
+		chkpPending++ // magma
+	}
+
+	// docIndex
+	chkpPending++ // magma
+	chkpDone := make(chan struct{})
 
 	s.chkpointCh = make(chan bool)
 	// a)do not resume mutations until checkpoint callback is completed.
@@ -2373,18 +2412,11 @@ func (mdb *bhiveSlice) doPersistSnapshot(s *bhiveSnapshot) {
 	// b)lss checkpoint is an memory operation, actual persistence happens lazily
 	// c)magma checkpoint currently persists memtables to disk.
 	s.chkpointCb = func(b *bhive.Bhive) error {
-		chkpWg.Done()
+		if atomic.AddInt32(&chkpPending, -1) == 0 {
+			close(chkpDone)
+		}
 		return nil
 	}
-
-	// mainIndex
-	chkpWg.Add(1) // lss
-	if mdb.persistFullVector {
-		chkpWg.Add(1) // magma
-	}
-
-	// docIndex
-	chkpWg.Add(1) // magma
 
 	s.MainSnap.Open() // close in CreateRecoveryPoint
 	s.BackSnap.Open() // close in CreateRecoveryPoint
@@ -2395,6 +2427,7 @@ func (mdb *bhiveSlice) doPersistSnapshot(s *bhiveSnapshot) {
 		if mdb.persistDoneCh == nil {
 			mdb.persistDoneCh = make(chan struct{})
 		}
+		mdb.persistingOSO = s.info.IsOSOSnap()
 		go mdb.persistSnapshot(s)
 	} else {
 		logging.Infof("bhiveSlice Slice Id %v, IndexInstId %v, PartitionId %v EnQueuing SnapshotId %v ondisk"+
@@ -2409,15 +2442,17 @@ func (mdb *bhiveSlice) doPersistSnapshot(s *bhiveSnapshot) {
 	mdb.persistorLock.Unlock()
 
 	select {
+	case <-chkpDone:
 	case <-s.chkpointCh:
-	default:
-		chkpWg.Wait()
 	}
 }
 
 func (mdb *bhiveSlice) persistSnapshot(s *bhiveSnapshot) {
 	if mdb.CheckCmdChStopped() {
-		close(s.chkpointCh)
+		s.MainSnap.Close() // opened in doPersistSnapshot
+		s.BackSnap.Close()
+
+		mdb.releaseChkp(s)
 
 		mdb.persistorLock.Lock()
 		doneCh := mdb.persistDoneCh
@@ -2452,9 +2487,9 @@ func (mdb *bhiveSlice) persistSnapshot(s *bhiveSnapshot) {
 	go func() {
 		defer wg.Done()
 
-		// use plasmaPersistenceMutex to serialize persistence for co-existence
-		plasmaPersistenceMutex.Lock()
-		defer plasmaPersistenceMutex.Unlock()
+		// use bhivePersistenceMutex to serialize persistence for co-existence
+		bhivePersistenceMutex.Lock()
+		defer bhivePersistenceMutex.Unlock()
 
 		mErr = mdb.mainstore.CreateRecoveryPoint2(s.MainSnap, meta, s.chkpointCb)
 		if mErr != nil {
@@ -2468,9 +2503,9 @@ func (mdb *bhiveSlice) persistSnapshot(s *bhiveSnapshot) {
 	go func() {
 		defer wg.Done()
 
-		// use plasmaPersistenceMutex to serialize persistence for co-existence
-		plasmaPersistenceMutex.Lock()
-		defer plasmaPersistenceMutex.Unlock()
+		// use bhivePersistenceMutex to serialize persistence for co-existence
+		bhivePersistenceMutex.Lock()
+		defer bhivePersistenceMutex.Unlock()
 
 		bErr = mdb.backstore.CreateRecoveryPoint2(s.BackSnap, meta, s.chkpointCb)
 		if bErr != nil {
@@ -2518,6 +2553,7 @@ func (mdb *bhiveSlice) persistSnapshot(s *bhiveSnapshot) {
 		if persistOk {
 			mdb.persistDoneCh = make(chan struct{})
 		}
+		mdb.persistingOSO = queuedS.info.IsOSOSnap()
 		go mdb.persistSnapshot(queuedS)
 		mdb.persistorLock.Unlock()
 		// Close the previous run's channel outside the lock.
@@ -2709,11 +2745,35 @@ func (mdb *bhiveSlice) closeQueuedSnapNoLock() {
 	if deQueuedS != nil {
 		deQueuedS.MainSnap.Close()
 		deQueuedS.BackSnap.Close()
-		close(deQueuedS.chkpointCh)
+		mdb.releaseChkp(deQueuedS)
 		logging.Infof("bhiveSlice Slice Id %v, IndexInstId %v, PartitionId %v DeQueuing SnapshotId %v ondisk"+
 			" snapshot.", mdb.id, mdb.idxInstId, mdb.idxPartnId, deQueuedS.id)
 	}
 	mdb.persistorQueue = nil
+}
+
+// releases the flush waiting in doPersistSnapshot for a snapshot that ends
+// without CreateRecoveryPoint2 (index drop, or a dropped queued snapshot
+// No checkpoint callback has invoked for it, so mark done here.
+func (mdb *bhiveSlice) releaseChkp(s *bhiveSnapshot) {
+	// mainIndex
+	chkpPending := 1
+	if mdb.persistFullVector {
+		chkpPending++ // magma
+	}
+
+	// docIndex
+	chkpPending++ // magma
+
+	if s.chkpointCb != nil {
+		for i := 0; i < chkpPending; i++ {
+			s.chkpointCb(nil)
+		}
+	}
+
+	if s.chkpointCh != nil {
+		close(s.chkpointCh)
+	}
 }
 
 // Wait for persistence snapshot to finish.
@@ -3346,7 +3406,13 @@ func (mdb *bhiveSlice) Destroy() {
 	}
 }
 
-func (mdb *bhiveSlice) GetEncryptionKeyByIdCb(keyId []byte) ([]byte, []byte, string) {
+// bhiveKeyCallbacks holds only what the storage encryption callbacks need.
+type bhiveKeyCallbacks struct {
+	bucketUUID string
+	cbs        SliceEncryptionCallbacks
+}
+
+func (kc bhiveKeyCallbacks) GetEncryptionKeyByIdCb(keyId []byte) ([]byte, []byte, string) {
 
 	var rk string
 	var cipher string
@@ -3356,13 +3422,13 @@ func (mdb *bhiveSlice) GetEncryptionKeyByIdCb(keyId []byte) ([]byte, []byte, str
 	// Methods getActiveKeyIdCipher, getKeyCipherById do EncryptionMgr cache lookup and then cbauth.GetEncryptionKeysBlocking()
 	// Thus key must be available, if key is not available it is treated as hard error in below calls.
 	if len(keyId) == 0 {
-		buuid := mdb.idxDefn.BucketUUID
-		masterEncryptionKeyBytes, rk, cipher = mdb.sliceEncryptionCallbacks.getActiveKeyIdCipher(kdtTypeServiceBucket, buuid)
+		buuid := kc.bucketUUID
+		masterEncryptionKeyBytes, rk, cipher = kc.cbs.getActiveKeyIdCipher(kdtTypeServiceBucket, buuid)
 		rkeyId = []byte(rk)
 	} else {
 		// Bhive instance belonging to a bucket can ask for key related to another bucket
 		keyIdStr := string(keyId)
-		masterEncryptionKeyBytes, cipher = mdb.sliceEncryptionCallbacks.getKeyCipherById(keyIdStr)
+		masterEncryptionKeyBytes, cipher = kc.cbs.getKeyCipherById(keyIdStr)
 		rkeyId = keyId
 	}
 
@@ -3373,7 +3439,7 @@ func (mdb *bhiveSlice) GetEncryptionKeyByIdCb(keyId []byte) ([]byte, []byte, str
 	return masterEncryptionKeyBytes, rkeyId, cipher
 }
 
-func (mdb *bhiveSlice) GetActiveKeyByPathCb(path string) ([]byte, []byte, string) {
+func (kc bhiveKeyCallbacks) GetActiveKeyByPathCb(path string) ([]byte, []byte, string) {
 	bucketUUID := GetBucketUUIDIndexPath2(path)
 
 	logging.Infof("bhiveSlice::GetActiveKeyByPathCb path: %v bucketUUID: %v", path, bucketUUID)
@@ -3382,7 +3448,7 @@ func (mdb *bhiveSlice) GetActiveKeyByPathCb(path string) ([]byte, []byte, string
 	if bucketUUID == common.BUCKET_UUID_NIL {
 		return nil, nil, ""
 	}
-	masterEncryptionKeyBytes, rk, cipher := mdb.sliceEncryptionCallbacks.getActiveKeyIdCipher(kdtTypeServiceBucket, bucketUUID)
+	masterEncryptionKeyBytes, rk, cipher := kc.cbs.getActiveKeyIdCipher(kdtTypeServiceBucket, bucketUUID)
 	rkeyId := []byte(rk)
 	if cipher == CipherNameNone {
 		return nil, nil, ""
@@ -3851,6 +3917,15 @@ func (s *bhiveSnapshot) Info() SnapshotInfo {
 	return s.info
 }
 
+func (s *bhiveSnapshot) String() string {
+
+	str := fmt.Sprintf("Index: %v ", s.idxInstId)
+	str += fmt.Sprintf("PartitionId: %v ", s.idxPartnId)
+	str += fmt.Sprintf("SliceId: %v ", s.slice.Id())
+	str += fmt.Sprintf("TS: %v ", s.ts)
+	return str
+}
+
 func (s *bhiveSnapshot) Close() error {
 
 	count := atomic.AddInt32(&s.refCount, int32(-1))
@@ -4182,6 +4257,15 @@ func (info *bhiveSnapshotInfo) IsOSOSnap() bool {
 
 func (info *bhiveSnapshotInfo) Stats() map[string]interface{} {
 	return info.IndexStats
+}
+
+func (info *bhiveSnapshotInfo) String() string {
+	snapType := common.NO_SNAP
+	if info.Ts != nil {
+		snapType = info.Ts.GetSnapType()
+	}
+	return fmt.Sprintf("SnapshotInfo: count:%v committed:%v snapType:%v docSeqno:%v", info.Count, info.Committed,
+		snapType, info.DocSeqno)
 }
 
 // //////////////////////////////////////////////////////////
