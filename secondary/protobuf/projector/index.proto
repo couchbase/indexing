@@ -106,4 +106,8 @@ message IndexDefn {
     optional bool   isCosine      = 22; // If distance metric is cosine dont index zero vectors
     
     repeated uint32 secExpressionsAttrs = 23; // Attributes for secondaryExpressions
+
+    // Vector storage formats ("fp16", "bf16"). Not set for fp32.
+    optional string persistedVectorFormat = 24; // Format of the full vector persisted for rerank
+    optional string centroidFormat        = 25; // Format of the codebook centroids
 }

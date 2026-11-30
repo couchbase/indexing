@@ -101,6 +101,16 @@ func ConvertIndexDefnToProtobuf(indexDefn c.IndexDefn) *protobuf.IndexDefn {
 			// [VECTOR_TODO]: Decouple include columns from vector index check
 			defn.Include = indexDefn.Include
 		}
+
+		// Vector storage formats, sent only when not fp32 so that the message
+		// of an fp32 index is unchanged. The projector uses them to reject
+		// vectors that FP16 or BF16 cannot hold.
+		if f := indexDefn.VectorMeta.GetPersistedVectorFormat(); f != c.VECTOR_FORMAT_FP32 {
+			defn.PersistedVectorFormat = proto.String(string(f))
+		}
+		if f := indexDefn.VectorMeta.GetCentroidFormat(); f != c.VECTOR_FORMAT_FP32 {
+			defn.CentroidFormat = proto.String(string(f))
+		}
 	}
 
 	return defn

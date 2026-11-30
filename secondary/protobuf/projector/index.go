@@ -160,6 +160,25 @@ type IndexEvaluator struct {
 
 	// coineSimilarity
 	isCosine bool
+
+	// checkFP16Range is set when the full vector or the centroids of the index
+	// are stored as FP16 and the similarity is not cosine. A vector with a
+	// value FP16 cannot hold is then rejected with ErrFP16OutOfRange.
+	checkFP16Range bool
+
+	// checkBF16Range is the same for BF16. It is not set when checkFP16Range
+	// is, since a value that fits FP16 always fits BF16.
+	checkBF16Range bool
+}
+
+// needsRangeCheck reports whether vectors must fit format for an index with
+// the given formats. Cosine is exempt: training normalizes the sample and the
+// full vector is normalized before it is written, so stored values are within ±1.
+func needsRangeCheck(format c.VectorStorageFormat, isCosine bool,
+	persistedVectorFormat, centroidFormat string) bool {
+
+	f := string(format)
+	return !isCosine && (persistedVectorFormat == f || centroidFormat == f)
 }
 
 // NewIndexEvaluator returns a reference to a new instance
@@ -272,6 +291,10 @@ func NewIndexEvaluator(
 		// Expected dimension of vectors in incoming document
 		ie.dimension = int(defn.GetDimension())
 		ie.isCosine = defn.GetIsCosine()
+		ie.checkFP16Range = needsRangeCheck(c.VECTOR_FORMAT_FP16, ie.isCosine,
+			defn.GetPersistedVectorFormat(), defn.GetCentroidFormat())
+		ie.checkBF16Range = !ie.checkFP16Range && needsRangeCheck(c.VECTOR_FORMAT_BF16, ie.isCosine,
+			defn.GetPersistedVectorFormat(), defn.GetCentroidFormat())
 
 		// Secondary fields or expressions for include columns
 		include := defn.GetInclude()
@@ -285,8 +308,9 @@ func NewIndexEvaluator(
 		}
 
 		logging.Infof("NewIndexEvaluator: InstId: %v, isVectorIndex: %v, vectorPos: %v, arrayPos: %v, "+
-			"vectorPosInFlattenedArray: %v, dimension: %v, include: %v", ie.instance.GetInstId(), ie.isVectorIndex,
-			ie.vectorPos, ie.arrayPos, ie.vectorPosInFlattenedArray, ie.dimension, ie.includeExprs)
+			"vectorPosInFlattenedArray: %v, dimension: %v, include: %v, checkFP16Range: %v, checkBF16Range: %v",
+			ie.instance.GetInstId(), ie.isVectorIndex, ie.vectorPos, ie.arrayPos, ie.vectorPosInFlattenedArray,
+			ie.dimension, ie.includeExprs, ie.checkFP16Range, ie.checkBF16Range)
 
 	default:
 		logging.Errorf("invalid expression type %v\n", exprtype)
@@ -836,6 +860,8 @@ type IndexEvaluatorStats struct {
 	ErrDataOutOfBounds        stats.Int64Val
 	ErrInvalidVectorType      stats.Int64Val
 	ErrZeroVectorForCosine    stats.Int64Val
+	ErrFP16OutOfRange         stats.Int64Val
+	ErrBF16OutOfRange         stats.Int64Val
 
 	// Sparse vector specific errors. Only ErrDataOutOfBounds above is shared
 	// with the dense vector validation path.
@@ -880,6 +906,8 @@ func (ie *IndexEvaluatorStats) Init() {
 	ie.ErrInvalidVectorDimension.Init()
 	ie.ErrHeterogenousVectorData.Init()
 	ie.ErrZeroVectorForCosine.Init()
+	ie.ErrFP16OutOfRange.Init()
+	ie.ErrBF16OutOfRange.Init()
 
 	ie.ErrInvalidSparseVector.Init()
 	ie.ErrZeroSparseVector.Init()
@@ -953,6 +981,14 @@ func (ies *IndexEvaluatorStats) GetVectorErrs() map[string]int64 {
 		out[getVectorStatStr(ErrZeroVectorForCosine)] = ies.ErrZeroVectorForCosine.Value()
 	}
 
+	if ies.ErrFP16OutOfRange.Value() > 0 {
+		out[getVectorStatStr(ErrFP16OutOfRange)] = ies.ErrFP16OutOfRange.Value()
+	}
+
+	if ies.ErrBF16OutOfRange.Value() > 0 {
+		out[getVectorStatStr(ErrBF16OutOfRange)] = ies.ErrBF16OutOfRange.Value()
+	}
+
 	if ies.ErrInvalidSparseVector.Value() > 0 {
 		out[getVectorStatStr(ErrInvalidSparseVector)] = ies.ErrInvalidSparseVector.Value()
 	}
@@ -989,6 +1025,12 @@ func (ies *IndexEvaluatorStats) updateErrCount(err error) {
 		return
 	case ErrZeroVectorForCosine:
 		ies.ErrZeroVectorForCosine.Add(1)
+		return
+	case ErrFP16OutOfRange:
+		ies.ErrFP16OutOfRange.Add(1)
+		return
+	case ErrBF16OutOfRange:
+		ies.ErrBF16OutOfRange.Add(1)
 		return
 	case ErrInvalidSparseVector:
 		ies.ErrInvalidSparseVector.Add(1)

@@ -15,6 +15,7 @@ import (
 	"github.com/couchbase/indexing/secondary/common"
 	qexpr "github.com/couchbase/query/expression"
 	qvalue "github.com/couchbase/query/value"
+	"github.com/golang/protobuf/proto"
 )
 
 // TODO:
@@ -141,7 +142,7 @@ func TestValidAndInvalidVectors(t *testing.T) {
 
 	for _, vector := range validVectors {
 		fmt.Printf("Validating vector: %v, dimension: %v\n", vector, dimension)
-		_, err := validateVector(vector, dimension, false)
+		_, err := validateVector(vector, dimension, false, false, false)
 
 		if err != nil {
 			t.Fatalf("Error observed while validating vector: %v, err: %v", vector, err)
@@ -160,7 +161,7 @@ func TestValidAndInvalidVectors(t *testing.T) {
 
 	for _, vector := range invalidVectors {
 		fmt.Printf("Validating vector: %v, dimension: %v\n", vector, dimension)
-		_, err := validateVector(vector, dimension, false)
+		_, err := validateVector(vector, dimension, false, false, false)
 
 		if err == nil {
 			t.Fatalf("Error was not observed while validating vector: %v. Expected non-nil error", vector)
@@ -423,4 +424,297 @@ func TestSparseDimOutOfBoundsStat(t *testing.T) {
 	if got := errs["sparse_dim_out_of_bounds"]; got != 1 {
 		t.Fatalf("sparse_dim_out_of_bounds = %v, expected 1. Full stats: %v", got, errs)
 	}
+}
+
+func TestFitsFP16(t *testing.T) {
+	tests := []struct {
+		in   float32
+		fits bool
+	}{
+		{0, true},
+		{1e-8, true}, // rounds to zero
+		{65504, true},
+		{65519.99, true}, // rounds down to 65,504
+		{-65519.99, true},
+		{65520, false}, // rounds to Inf
+		{-65520, false},
+		{float32(65519.9999), false}, // 65,520 once converted to float32
+		{1e6, false},
+		{math.MaxFloat32, false},
+		{float32(math.Inf(1)), false},
+		{float32(math.NaN()), false},
+	}
+	for _, tt := range tests {
+		if got := fitsFP16(tt.in); got != tt.fits {
+			t.Errorf("fitsFP16(%v) = %v, want %v", tt.in, got, tt.fits)
+		}
+	}
+}
+
+func TestNeedsRangeCheck(t *testing.T) {
+	tests := []struct {
+		name                string
+		format              common.VectorStorageFormat
+		isCosine            bool
+		persisted, centroid string
+		want                bool
+	}{
+		{"fp16: fp32 (fields unset)", common.VECTOR_FORMAT_FP16, false, "", "", false},
+		{"fp16: persisted fp16, centroids follow", common.VECTOR_FORMAT_FP16, false, "fp16", "fp16", true},
+		{"fp16: persisted fp16, centroids fp32", common.VECTOR_FORMAT_FP16, false, "fp16", "", true},
+		{"fp16: persisted fp32, centroids fp16", common.VECTOR_FORMAT_FP16, false, "", "fp16", true},
+		{"fp16: persisted bf16, centroids fp16", common.VECTOR_FORMAT_FP16, false, "bf16", "fp16", true},
+		{"fp16: bf16 only", common.VECTOR_FORMAT_FP16, false, "bf16", "bf16", false},
+		{"fp16: cosine", common.VECTOR_FORMAT_FP16, true, "fp16", "fp16", false},
+		{"bf16: persisted bf16", common.VECTOR_FORMAT_BF16, false, "bf16", "bf16", true},
+		{"bf16: centroids bf16", common.VECTOR_FORMAT_BF16, false, "fp16", "bf16", true},
+		{"bf16: fp16 only", common.VECTOR_FORMAT_BF16, false, "fp16", "fp16", false},
+		{"bf16: cosine", common.VECTOR_FORMAT_BF16, true, "bf16", "bf16", false},
+	}
+	for _, tt := range tests {
+		if got := needsRangeCheck(tt.format, tt.isCosine, tt.persisted, tt.centroid); got != tt.want {
+			t.Errorf("%s: needsRangeCheck = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestFitsBF16(t *testing.T) {
+	tests := []struct {
+		in   float32
+		fits bool
+	}{
+		{0, true},
+		{1e-44, true}, // rounds to zero
+		{70000, true}, // too large for FP16, fine for BF16
+		{1e38, true},
+		{3.396177326406364e38, true},  // largest float32 that rounds to a finite BF16
+		{3.39617752923046e38, false},  // first float32 that rounds to Inf
+		{-3.39617752923046e38, false}, // negative
+		{math.MaxFloat32, false},
+		{float32(math.Inf(1)), false},
+		{float32(math.NaN()), false},
+	}
+	for _, tt := range tests {
+		if got := fitsBF16(tt.in); got != tt.fits {
+			t.Errorf("fitsBF16(%v) = %v, want %v", tt.in, got, tt.fits)
+		}
+	}
+}
+
+func TestValidateVectorBF16Range(t *testing.T) {
+	tests := []struct {
+		name           string
+		value          float64
+		checkBF16Range bool
+		wantErr        error
+	}{
+		{"too large for FP16 is fine", 70000, true, nil},
+		{"largest fitting value", 3.396177326406364e38, true, nil},
+		{"rounds to Inf", 3.39617752923046e38, true, ErrBF16OutOfRange},
+		{"FP32 max", math.MaxFloat32, true, ErrBF16OutOfRange},
+		{"negative FP32 max", -math.MaxFloat32, true, ErrBF16OutOfRange},
+		{"FP32 max without check", math.MaxFloat32, false, nil},
+		{"beyond float32 is still out of bounds", math.MaxFloat64, true, ErrDataOutOfBounds},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			vector := qvalue.NewValue([]interface{}{0.5, tt.value, 0.25})
+			_, err := validateVector(vector, 3, false, false, tt.checkBF16Range)
+			if err != tt.wantErr {
+				t.Fatalf("validateVector(%v) err = %v, want %v", tt.value, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestBF16OutOfRangeStat(t *testing.T) {
+	var stats IndexEvaluatorStats
+	stats.Init()
+
+	stats.updateErrCount(ErrBF16OutOfRange)
+
+	errs := stats.GetVectorErrs()
+	if got := errs["bf16_out_of_range"]; got != 1 {
+		t.Fatalf("bf16_out_of_range = %v, expected 1. Full stats: %v", got, errs)
+	}
+}
+
+// NewIndexEvaluator sets at most one range check: FP16 when either format is
+// fp16 (it is the stricter limit), otherwise BF16 when either format is bf16.
+func TestNewIndexEvaluatorRangeChecks(t *testing.T) {
+	tests := []struct {
+		name                string
+		isCosine            bool
+		persisted, centroid string
+		wantFP16, wantBF16  bool
+	}{
+		{"fp32 (fields unset)", false, "", "", false, false},
+		{"fp16", false, "fp16", "fp16", true, false},
+		{"bf16", false, "bf16", "bf16", false, true},
+		{"bf16 full vector, fp16 centroids", false, "bf16", "fp16", true, false},
+		{"fp16 full vector, bf16 centroids", false, "fp16", "bf16", true, false},
+		{"bf16 full vector, fp32 centroids", false, "bf16", "", false, true},
+		{"cosine bf16", true, "bf16", "bf16", false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			defn := &IndexDefn{
+				DefnID:          proto.Uint64(1),
+				Bucket:          proto.String("b"),
+				IsPrimary:       proto.Bool(false),
+				Name:            proto.String("idx"),
+				Using:           StorageType_memory_optimized.Enum(),
+				ExprType:        ExprType_N1QL.Enum(),
+				SecExpressions:  []string{"`emb`"},
+				PartitionScheme: PartitionScheme_SINGLE.Enum(),
+				HasVectorAttr:   []bool{true},
+				Dimension:       proto.Uint64(4),
+				IsCosine:        proto.Bool(tt.isCosine),
+			}
+			if tt.persisted != "" {
+				defn.PersistedVectorFormat = proto.String(tt.persisted)
+			}
+			if tt.centroid != "" {
+				defn.CentroidFormat = proto.String(tt.centroid)
+			}
+			inst := &IndexInst{InstId: proto.Uint64(7), State: IndexState_IndexActive.Enum(), Definition: defn}
+
+			ie, err := NewIndexEvaluator(inst, FeedVersion_cheshireCat, "b")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ie.checkFP16Range != tt.wantFP16 || ie.checkBF16Range != tt.wantBF16 {
+				t.Fatalf("checkFP16Range %v checkBF16Range %v, want %v %v",
+					ie.checkFP16Range, ie.checkBF16Range, tt.wantFP16, tt.wantBF16)
+			}
+		})
+	}
+}
+
+func TestValidateVectorFP16Range(t *testing.T) {
+	tests := []struct {
+		name           string
+		value          float64
+		checkFP16Range bool
+		wantErr        error
+	}{
+		{"largest FP16 value", 65504, true, nil},
+		{"rounds down to 65,504", 65519.99, true, nil},
+		{"negative, rounds down", -65519.99, true, nil},
+		{"overflows to Inf", 65520, true, ErrFP16OutOfRange},
+		{"negative overflow", -65520, true, ErrFP16OutOfRange},
+		{"float32 rounds up to 65,520", 65519.9999, true, ErrFP16OutOfRange},
+		{"large value", 1e6, true, ErrFP16OutOfRange},
+		{"tiny value rounds to zero", 1e-8, true, nil},
+		{"large value without check", 1e6, false, nil},
+		{"beyond float32 is still out of bounds", math.MaxFloat64, true, ErrDataOutOfBounds},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// The out-of-range value sits between valid ones.
+			vector := qvalue.NewValue([]interface{}{0.5, tt.value, 0.25})
+			vec, err := validateVector(vector, 3, false, tt.checkFP16Range, false)
+			if err != tt.wantErr {
+				t.Fatalf("validateVector(%v) err = %v, want %v", tt.value, err, tt.wantErr)
+			}
+			if err == nil && vec[1] != float32(tt.value) {
+				t.Fatalf("validateVector(%v) stored %v, want %v", tt.value, vec[1], float32(tt.value))
+			}
+		})
+	}
+}
+
+func TestGetValidVectorsFromArrayFP16(t *testing.T) {
+	vectors := qvalue.Values{
+		qvalue.NewValue([]interface{}{1.0, 2.0}),
+		qvalue.NewValue([]interface{}{1.0, 70000.0}),
+		qvalue.NewValue([]interface{}{3.0, 4.0}),
+	}
+	vecs, vals := getValidVectorsFromArray(vectors, 2, false, true, false, false)
+	if len(vecs) != 2 || len(vals) != 2 {
+		t.Fatalf("got %v vectors and %v values, want 2 and 2", len(vecs), len(vals))
+	}
+	if vecs[0][1] != 2 || vecs[1][1] != 4 {
+		t.Fatalf("unexpected vectors kept: %v", vecs)
+	}
+
+	vecs, _ = getValidVectorsFromArray(vectors, 2, false, false, false, false)
+	if len(vecs) != 3 {
+		t.Fatalf("without the check got %v vectors, want 3", len(vecs))
+	}
+}
+
+func TestFP16OutOfRangeStat(t *testing.T) {
+	var stats IndexEvaluatorStats
+	stats.Init()
+
+	stats.updateErrCount(ErrFP16OutOfRange)
+
+	errs := stats.GetVectorErrs()
+	if got := errs["fp16_out_of_range"]; got != 1 {
+		t.Fatalf("fp16_out_of_range = %v, expected 1. Full stats: %v", got, errs)
+	}
+}
+
+// An out-of-range vector follows the existing invalid-vector rules: as the
+// leading key the document is not indexed, otherwise the vector is indexed
+// as NULL. Both are counted in fp16_out_of_range.
+func TestFP16OutOfRangeLeadingAndNonLeadingKey(t *testing.T) {
+	newEvaluator := func(t *testing.T, exprs []string, vectorPos int) *IndexEvaluator {
+		cExprs, err := CompileN1QLExpression(exprs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stats := &IndexEvaluatorStats{}
+		stats.Init()
+		return &IndexEvaluator{
+			skExprs:        cExprs,
+			stats:          stats,
+			arrayPos:       -1,
+			isVectorIndex:  true,
+			vectorPos:      vectorPos,
+			dimension:      2,
+			checkFP16Range: true,
+		}
+	}
+	transform := func(t *testing.T, ie *IndexEvaluator, doc string) ([]byte, [][]float32) {
+		docval := qvalue.NewAnnotatedValue(qvalue.NewParsedValue([]byte(doc), true))
+		key, _, vectors, _, err := N1QLTransformForVectorIndex([]byte("docid"), docval,
+			qexpr.NewIndexContext(), make([]byte, 0, 1024), ie)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key, vectors
+	}
+	inRange := `{"city": "Pune", "emb": [65504, 1]}`
+	outOfRange := `{"city": "Pune", "emb": [65520, 1]}`
+
+	t.Run("leading key", func(t *testing.T) {
+		ie := newEvaluator(t, []string{"emb"}, 0)
+
+		if key, vectors := transform(t, ie, inRange); key == nil || len(vectors) != 1 || vectors[0] == nil {
+			t.Fatalf("in-range vector: key %v, vectors %v; want the vector indexed", key, vectors)
+		}
+		if key, vectors := transform(t, ie, outOfRange); key != nil || vectors != nil {
+			t.Fatalf("out-of-range vector: key %v, vectors %v; want the document skipped", key, vectors)
+		}
+		if got := ie.stats.GetVectorErrs()["fp16_out_of_range"]; got != 1 {
+			t.Fatalf("fp16_out_of_range = %v, want 1", got)
+		}
+	})
+
+	t.Run("non-leading key", func(t *testing.T) {
+		ie := newEvaluator(t, []string{"city", "emb"}, 1)
+
+		key, vectors := transform(t, ie, outOfRange)
+		if key == nil {
+			t.Fatalf("out-of-range vector: document skipped, want it indexed with a NULL vector")
+		}
+		if len(vectors) != 1 || vectors[0] != nil {
+			t.Fatalf("out-of-range vector: vectors %v, want a single nil vector", vectors)
+		}
+		if got := ie.stats.GetVectorErrs()["fp16_out_of_range"]; got != 1 {
+			t.Fatalf("fp16_out_of_range = %v, want 1", got)
+		}
+	})
 }

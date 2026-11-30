@@ -25,6 +25,8 @@ var ErrInvalidVectorDimension = errors.New("Length of VECTOR in incoming documen
 var ErrHeterogenousVectorData = errors.New("All entries of a vector are expected to be floating point numbers. Found other data types")
 var ErrDataOutOfBounds = errors.New("Value of the vector exceeds float32 range")
 var ErrZeroVectorForCosine = errors.New("Zero vector for cosine distance")
+var ErrFP16OutOfRange = errors.New("Value of the vector exceeds fp16 range (|x| >= 65520)")
+var ErrBF16OutOfRange = errors.New("Value of the vector exceeds bf16 range (|x| >= 3.3961775e38)")
 var ErrZeroSparseVector = errors.New("Zero sparse vector")
 var ErrInvalidSparseVector = errors.New("Invalid sparse vector")
 var ErrDuplicateIndicesSparseVector = errors.New("Sparse vector contains duplicate indices")
@@ -42,6 +44,10 @@ func getVectorStatStr(err error) string {
 		return "data_out_of_bounds"
 	case ErrZeroVectorForCosine:
 		return "zero_vector_for_cosine"
+	case ErrFP16OutOfRange:
+		return "fp16_out_of_range"
+	case ErrBF16OutOfRange:
+		return "bf16_out_of_range"
 	case ErrInvalidSparseVector:
 		return "invalid_sparse_vec"
 	case ErrZeroSparseVector:
@@ -287,7 +293,7 @@ func N1QLTransformForVectorIndex(
 					if ie.skExprsAttrs.IsSparseAttrAtPos(keyPos) {
 						vector, err = validateSparseVector(key)
 					} else {
-						vector, err = validateVector(key, ie.dimension, ie.isCosine)
+						vector, err = validateVector(key, ie.dimension, ie.isCosine, ie.checkFP16Range, ie.checkBF16Range)
 					}
 
 					if err != nil { // invalid vector entry
@@ -332,7 +338,7 @@ func N1QLTransformForVectorIndex(
 					}
 				} else if keyPos == ie.vectorPos { // array of vectors
 					isSparseVector := ie.skExprsAttrs.IsSparseAttrAtPos(keyPos)
-					vectors, array = getValidVectorsFromArray(array, ie.dimension, ie.isCosine, isSparseVector)
+					vectors, array = getValidVectorsFromArray(array, ie.dimension, ie.isCosine, ie.checkFP16Range, ie.checkBF16Range, isSparseVector)
 					if len(array) == 0 {
 						return nil, nil, nil, nil, nil
 					}
@@ -358,7 +364,7 @@ func N1QLTransformForVectorIndex(
 						}
 
 						isSparseVector := ie.skExprsAttrs.IsSparseAttrAtPos(keyPos)
-						vectors, array = getValidVectorsFromArray(array, ie.dimension, ie.isCosine, isSparseVector)
+						vectors, array = getValidVectorsFromArray(array, ie.dimension, ie.isCosine, ie.checkFP16Range, ie.checkBF16Range, isSparseVector)
 						if len(array) == 0 {
 							return nil, nil, nil, nil, nil
 						}
@@ -622,7 +628,27 @@ func validateSparseVector(vector qvalue.Value) ([]float32, error) {
 	return res, nil
 }
 
-func validateVector(vector qvalue.Value, dimension int, isCosine bool) ([]float32, error) {
+// fitsFP16 reports whether f can be stored as FP16 (IEEE 754 binary16, round
+// to nearest, ties to even) without becoming ±Inf, that is |f| < 65,520. It
+// uses the query helper behind ENCODE_VECTOR(..., "fp16"), so both apply the
+// same rule.
+func fitsFP16(f float32) bool {
+	_, ok := qexpr.FP64ToFP16(float64(f))
+	return ok
+}
+
+// fitsBF16 is the same for BF16: |f| < 3.3961775e38, the top 0.2% of the
+// float32 range being the only values that become ±Inf.
+func fitsBF16(f float32) bool {
+	_, ok := qexpr.FP64ToBF16(float64(f))
+	return ok
+}
+
+// validateVector checks a dense vector and returns it as float32. When
+// checkFP16Range (checkBF16Range) is set, a vector with a value that FP16
+// (BF16) cannot hold is rejected with ErrFP16OutOfRange (ErrBF16OutOfRange).
+func validateVector(vector qvalue.Value, dimension int,
+	isCosine, checkFP16Range, checkBF16Range bool) ([]float32, error) {
 	if vector.Type() != qvalue.ARRAY {
 		return nil, ErrInvalidVectorType
 	}
@@ -651,16 +677,26 @@ func validateVector(vector qvalue.Value, dimension int, isCosine bool) ([]float3
 			if vf < -math.MaxFloat32 || vf > math.MaxFloat32 {
 				return nil, ErrDataOutOfBounds
 			}
+			f := (float32)(vf)
+			// Check the float32 value: it is what the indexer stores, and the
+			// conversion can round a value just below the limit up to it.
+			if checkFP16Range && !fitsFP16(f) {
+				return nil, ErrFP16OutOfRange
+			}
+			if checkBF16Range && !fitsBF16(f) {
+				return nil, ErrBF16OutOfRange
+			}
 			if vf != 0 {
 				nonZeroCount++
 			}
-			res[i] = (float32)(vf)
+			res[i] = f
 		}
 	}
 	return res, nil
 }
 
-func getValidVectorsFromArray(vectors qvalue.Values, dimension int, isCosine, isSparseVector bool) ([][]float32, []qvalue.Value) {
+func getValidVectorsFromArray(vectors qvalue.Values, dimension int,
+	isCosine, checkFP16Range, checkBF16Range, isSparseVector bool) ([][]float32, []qvalue.Value) {
 	var outVec [][]float32
 	var outVal []qvalue.Value
 	for i := range vectors {
@@ -669,7 +705,7 @@ func getValidVectorsFromArray(vectors qvalue.Values, dimension int, isCosine, is
 		if isSparseVector {
 			vec, err = validateSparseVector(vectors[i])
 		} else {
-			vec, err = validateVector(vectors[i], dimension, isCosine)
+			vec, err = validateVector(vectors[i], dimension, isCosine, checkFP16Range, checkBF16Range)
 		}
 		if err != nil {
 			// If vector is missing/null, then skip indexing the document
