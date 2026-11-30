@@ -40,10 +40,14 @@ func NewAESGCM256ContextWithOpenSSL(keyId string, keyData []byte, kdfLabel []byt
 	return gocbcrypto.NewAESGCM256ContextWithOpenSSL([]byte(keyId), keyData, kdfLabel, nonceCnt)
 }
 
-// CryptFileReader is indexer interface for gocbcrypto.CryptFileWriter
+// CryptFileReader is indexer interface for gocbcrypto.CryptFileReader
 type CryptFileReader interface {
 	Reset()
 	GetCtx() gocbcrypto.EncryptionContext
+	// ReadAndDecryptBlock returns the next decrypted block, or io.EOF at a
+	// clean end of file. The returned slice is owned by the reader and is
+	// reused by the next call.
+	ReadAndDecryptBlock() ([]byte, error)
 }
 
 // IsFileEncrypted reports whether filepath was written by gocbcrypto.
