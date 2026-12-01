@@ -1755,33 +1755,45 @@ func (e *EncryptionMgr) getActiveKeyCipherMetadataCb() (*EaRKey, error) {
 }
 
 func (e *EncryptionMgr) getKeyCipherByIDMetadataCb(keyID common.KeyID) (*EaRKey, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
 	if keyID == "" {
 		return &cbauthimpl.EaRKey{}, nil
 	}
 
-	key, err := e.getKeyCacheByKeyid(MetadataKDT, keyID)
-	if err == nil {
-		return &key, err
-	}
+	var key EaRKey
+	var err error
+	func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
 
-	// do sync + blocking sync
-	info, err := cbauth.GetEncryptionKeys(MetadataKDT)
-	if err == nil {
-		e.SetClusterEncrKeysInfoNoLock(MetadataKDT, info)
-	} else {
-		info, err = cbauth.GetEncryptionKeysBlocking(context.Background(), MetadataKDT)
-		e.SetClusterEncrKeysInfoNoLock(MetadataKDT, info)
-	}
-
-	if err == nil {
 		key, err = e.getKeyCacheByKeyid(MetadataKDT, keyID)
-		return &key, err
+	}()
+	if err == nil {
+		return &key, nil
 	}
 
-	return nil, err
+	// Wait without e.mu: refreshKeysCallback takes e.mu, and ns_server pushes
+	// the next key type only after the callback for the previous one returns.
+	if _, err = cbauth.GetEncryptionKeysBlocking(context.Background(), MetadataKDT); err != nil {
+		return nil, err
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if key, err = e.getKeyCacheByKeyid(MetadataKDT, keyID); err == nil {
+		return &key, nil
+	}
+
+	info, err := cbauth.GetEncryptionKeys(MetadataKDT)
+	if err != nil {
+		return nil, err
+	}
+	e.SetClusterEncrKeysInfoNoLock(MetadataKDT, info)
+
+	if key, err = e.getKeyCacheByKeyid(MetadataKDT, keyID); err != nil {
+		return nil, err
+	}
+	return &key, nil
 }
 
 func (e *EncryptionMgr) getEncryptionKeysMetadataCb() (*EncrKeysInfo, error) {
