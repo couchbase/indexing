@@ -1361,25 +1361,34 @@ func (e *EncryptionMgr) getKeyCipherById(keyId string) ([]byte, string) {
 		return []byte{}, CipherNameNone
 	}
 
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	// lookup returns the cached kdt and key for keyId.
+	lookup := func() (kdt KeyDataType, ok bool, earkey EaRKey, err error) {
+		e.mu.Lock()
+		defer e.mu.Unlock()
 
-	kdt, ok := e.keyidKdtMap[keyId]
+		if kdt, ok = e.keyidKdtMap[keyId]; ok {
+			earkey, err = e.getKeyCacheByKeyid(kdt, keyId)
+		}
+		return
+	}
+
+	// e.mu is not held while waiting for keys: refreshKeysCallback takes e.mu,
+	// and ns_server pushes the next key type only after it returns.
+	kdt, ok, earkey, err := lookup()
 	if !ok {
 		// kdt for the keyid is not cached thus refresh keys for all bucket KDTs
 		// from cbauth and retry. Keyids are unique across buckets.
-		e.refreshAllBucketKeys(true /*noLock*/)
+		e.refreshAllBucketKeys(false /*noLock*/)
 
 		// ENCRYPT_TODO: Try getting keys for keydatatypes log, config, audit when being used to match with keyId.
 
-		kdt, ok = e.keyidKdtMap[keyId]
+		kdt, ok, earkey, err = lookup()
 		if !ok {
 			// No keydata is available for keyId for all possible keydatatypes
 			return []byte{}, CipherNameNone
 		}
 	}
 
-	earkey, err := e.getKeyCacheByKeyid(kdt, keyId)
 	if err != nil {
 		logging.Warnf("EncryptionMgr:getKeyCipherById for key:%v err:%v",
 			logKeyIDs(keyId), err.Error())
@@ -1393,6 +1402,14 @@ func (e *EncryptionMgr) getKeyCipherById(keyId string) ([]byte, string) {
 		logging.Fatalf("EncryptionMgr:getKeyCipherById retry for key:%v err:%v",
 			logKeyIDs(keyId), err.Error())
 		panic(err)
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	// A refreshKeysCallback may have cached newer keys during the wait.
+	if latest, err := cbauth.GetEncryptionKeys(kdt); err == nil {
+		encrKeysInfo = latest
 	}
 	// Update encryption related info
 	e.SetClusterEncrKeysInfoNoLock(kdt, encrKeysInfo)
