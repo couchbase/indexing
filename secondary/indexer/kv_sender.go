@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -1615,23 +1616,24 @@ func debugPrintTs(tsList []*protobuf.TsVbuuid, bucket string) string {
 }
 
 func formatInstances(instances []*protobuf.Instance) string {
-	instanceStr := "["
+	var b strings.Builder
+	b.WriteString("[")
 	for _, instance := range instances {
 		inst := instance.GetIndexInstance()
 		defn := inst.GetDefinition()
-		instanceStr += "indexInstance:<"
-		instanceStr += fmt.Sprintf("instId:%v ", inst.GetInstId())
-		instanceStr += fmt.Sprintf("state:%v ", inst.GetState())
-		instanceStr += fmt.Sprintf(" definition:<defnID:%v bucket:%v scope:%v "+
+		b.WriteString("indexInstance:<")
+		fmt.Fprintf(&b, "instId:%v ", inst.GetInstId())
+		fmt.Fprintf(&b, "state:%v ", inst.GetState())
+		fmt.Fprintf(&b, " definition:<defnID:%v bucket:%v scope:%v "+
 			"collection:%v isPrimary:%v name:%v using:%v "+
 			"exprType:%v secExpressions:%v partitionScheme:%v whereExpression:%v > ",
 			defn.GetDefnID(), defn.GetBucket(), defn.GetScope(), defn.GetCollection(),
 			defn.GetIsPrimary(), defn.GetName(), defn.GetUsing(), defn.GetExprType(),
 			logging.TagUD(defn.GetSecExpressions()), defn.GetPartitionScheme(),
 			logging.TagUD(defn.GetWhereExpression()))
-		instanceStr += fmt.Sprintf("partn:%v", inst.GetPartitionObject())
-		instanceStr += "> "
+		fmt.Fprintf(&b, "partn:%v", inst.GetPartitionObject())
+		b.WriteString("> ")
 	}
-	instanceStr += "]"
-	return instanceStr
+	b.WriteString("]")
+	return b.String()
 }

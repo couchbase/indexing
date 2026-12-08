@@ -1933,7 +1933,7 @@ func (mdb *bhiveSlice) getQuantizedCodeForVectors(vecs [][]float32, codeSize int
 func (mdb *bhiveSlice) recoverCodebook(codebookPath string) error {
 	// Construct codebook path
 	newFilePath := filepath.Join(mdb.storageDir, codebookPath)
-	removeStaleCodebookFiles(newFilePath)
+	removeStaleCodebookFile(newFilePath)
 	_, err := iowrap.Os_Stat(newFilePath)
 	if os.IsNotExist(err) {
 		logging.Warnf("bhiveSlice::recoverCodebook error observed while recovering from codebookPath: %v, err: %v", newFilePath, err)

@@ -105,12 +105,28 @@ const (
 
 // crlVerifyPeerCertificate returns a tls.Config.VerifyPeerCertificate callback
 // that rejects peer certificates revoked under ns_server's CRL policy for the
-// given scope. All TLS builders use this so the cbauth call lives in one place.
-// cbauth.CRLsValidate returns nil immediately when CRL checking is not
-// configured, so this is a cheap no-op unless a policy is set.
+// given scope. Client TLS builders use this; server builders use
+// crlVerifyConnection. cbauth.CRLsValidate returns nil immediately when CRL
+// checking is not configured, so this is a cheap no-op unless a policy is set.
 func crlVerifyPeerCertificate(scope cbauth.CRLScope) func([][]byte, [][]*x509.Certificate) error {
 	return func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
 		return cbauth.CRLsValidate(rawCerts, verifiedChains, scope)
+	}
+}
+
+// crlVerifyConnection returns a tls.Config.VerifyConnection callback running the
+// same CRL check as crlVerifyPeerCertificate. Server configs must use this one:
+// crypto/tls does not call VerifyPeerCertificate when a client resumes a session
+// (TLS 1.2 ticket or TLS 1.3 PSK), so a certificate revoked after its session was
+// issued would keep authenticating. VerifyConnection runs on every handshake,
+// full or resumed, with the peer certificates restored from the session.
+func crlVerifyConnection(scope cbauth.CRLScope) func(tls.ConnectionState) error {
+	return func(cs tls.ConnectionState) error {
+		rawCerts := make([][]byte, len(cs.PeerCertificates))
+		for i, cert := range cs.PeerCertificates {
+			rawCerts[i] = cert.Raw
+		}
+		return cbauth.CRLsValidate(rawCerts, cs.VerifiedChains, scope)
 	}
 }
 
@@ -993,7 +1009,7 @@ func getCurrentTLSConfigFromSettingForServer(setting *SecuritySetting, scope cba
 			// embedded clients) and use the nodeToNode scope. The indexer
 			// HTTPS endpoint also receives external client requests, so it
 			// uses the clientAuth scope, matching ns_server's HTTPS listener.
-			config.VerifyPeerCertificate = crlVerifyPeerCertificate(scope)
+			config.VerifyConnection = crlVerifyConnection(scope)
 		}
 	}
 

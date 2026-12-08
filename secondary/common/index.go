@@ -1247,6 +1247,26 @@ var DEFAULT_SPARSE_VECTOR_SIMILARITY = "DOT"
 // vectors when the index definition does not specify one.
 const DEFAULT_SPARSEJL_DIM = 2048
 
+// VectorStorageFormat is the encoding used to persist vector data of an
+// index: the full vector kept for rerank, or the IVF centroids in the codebook.
+type VectorStorageFormat string
+
+const (
+	VECTOR_FORMAT_FP32 VectorStorageFormat = "fp32"
+	VECTOR_FORMAT_FP16 VectorStorageFormat = "fp16"
+	VECTOR_FORMAT_BF16 VectorStorageFormat = "bf16"
+)
+
+// ElemSize returns the number of bytes used to store one vector component.
+func (f VectorStorageFormat) ElemSize() int {
+	switch f {
+	case VECTOR_FORMAT_FP16, VECTOR_FORMAT_BF16:
+		return 2
+	default:
+		return 4
+	}
+}
+
 type VectorMetadata struct {
 	IsCompositeIndex  bool             `json:"isCompositeIndex,omitempty"`
 	IsBhive           bool             `json:"isBhive,omitempty"`
@@ -1255,6 +1275,13 @@ type VectorMetadata struct {
 	Nprobes           int              `json:"nprobes,omitempty"`
 	TrainList         int              `json:"trainlist,omitempty"`
 	PersistFullVector bool             `json:"persistFullVector,omitempty"`
+
+	// PersistedVectorFormat is left empty for fp32 so that definitions of fp32
+	// indexes are unchanged. CentroidFormat is set only when centroid_format is
+	// specified; otherwise centroids follow DefaultCentroidFormat(). Use the Get*
+	// accessors to read them.
+	PersistedVectorFormat VectorStorageFormat `json:"persistedVectorFormat,omitempty"`
+	CentroidFormat        VectorStorageFormat `json:"centroidFormat,omitempty"`
 
 	TrainListWait bool `json:"trainListWait,omitempty"`
 
@@ -1286,6 +1313,9 @@ func (v *VectorMetadata) Clone() *VectorMetadata {
 		Quantizer:         v.Quantizer.Clone(),
 		SparseJLDimension: v.SparseJLDimension,
 		SparseMaxTerms:    v.SparseMaxTerms,
+
+		PersistedVectorFormat: v.PersistedVectorFormat,
+		CentroidFormat:        v.CentroidFormat,
 	}
 
 	return newMeta
@@ -1321,6 +1351,13 @@ func (v *VectorMetadata) IsEquivalent(u *VectorMetadata) bool {
 		return false
 	}
 
+	// Persisted formats change what is stored, so indexes with different
+	// formats are not equivalent (unset = fp32).
+	if v.GetPersistedVectorFormat() != u.GetPersistedVectorFormat() ||
+		v.GetCentroidFormat() != u.GetCentroidFormat() {
+		return false
+	}
+
 	return v.Quantizer.IsEquivalent(u.Quantizer)
 }
 
@@ -1351,13 +1388,39 @@ func (v *VectorMetadata) WaitForTrainList() bool {
 	return v.TrainListWait
 }
 
+// GetPersistedVectorFormat returns the format of the full vector persisted for
+// rerank. Indexes created without persisted_vector_format use fp32.
+func (v *VectorMetadata) GetPersistedVectorFormat() VectorStorageFormat {
+	if v == nil || v.PersistedVectorFormat == "" {
+		return VECTOR_FORMAT_FP32
+	}
+	return v.PersistedVectorFormat
+}
+
+// GetCentroidFormat returns the format of the IVF centroids in the codebook.
+// Indexes created without centroid_format use DefaultCentroidFormat().
+func (v *VectorMetadata) GetCentroidFormat() VectorStorageFormat {
+	if v == nil || v.CentroidFormat == "" {
+		return v.DefaultCentroidFormat()
+	}
+	return v.CentroidFormat
+}
+
+// DefaultCentroidFormat returns the centroid format used when centroid_format is
+// not specified: it follows persisted_vector_format for every quantizer.
+func (v *VectorMetadata) DefaultCentroidFormat() VectorStorageFormat {
+	return v.GetPersistedVectorFormat()
+}
+
 func (v *VectorMetadata) String() string {
 	if v == nil {
 		return ""
 	}
 
-	return fmt.Sprintf("CompositeVector: %v, BHIVE: %v, Dimension: %v, Similarity: %v, Quantizer: %v, nprobes: %v, trainListWait: %v",
-		v.IsCompositeIndex, v.IsBhive, v.Dimension, v.Similarity, v.Quantizer.String(), v.Nprobes, v.TrainListWait)
+	return fmt.Sprintf("CompositeVector: %v, BHIVE: %v, Dimension: %v, Similarity: %v, Quantizer: %v, nprobes: %v, trainListWait: %v, "+
+		"persistedVectorFormat: %v, centroidFormat: %v",
+		v.IsCompositeIndex, v.IsBhive, v.Dimension, v.Similarity, v.Quantizer.String(), v.Nprobes, v.TrainListWait,
+		v.GetPersistedVectorFormat(), v.GetCentroidFormat())
 }
 
 // GetTrainListSize returns the effective minimum number of training items required for this
