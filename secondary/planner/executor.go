@@ -6357,6 +6357,12 @@ func PopulateAlternateShardIds(solution *Solution, indexes []*IndexUsage, binSiz
 
 	if solution.shardDealer != nil {
 		solution.shardDealer.SetMoveInstanceCallback(solution.shardDealerMoveInstCallback)
+	} else if useShardDealer && len(indexesPartnDist) != 0 {
+		// The caller and createShardDealerForIndexers read the settings separately, so a
+		// settings change in between, or a failed settings read, can leave no dealer.
+		logging.Warnf("Planner::PopulateAlternateShardIds shard dealer is not initialised. " +
+			"Using the non shard dealer path to populate alternate shardIds")
+		useShardDealer = false
 	}
 
 	getTargetNodes := func(defnId common.IndexDefnId, partnId common.PartitionId) map[*IndexerNode]map[*IndexUsage]bool {
