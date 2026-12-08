@@ -4177,51 +4177,31 @@ func (s *storageMgr) handleEncryptionDropKey(cmd Message) {
 					go func() {
 						defer wg.Done()
 
-						// Make sure that slice book-keeping has active bucket key for data encrypted using dropKeyIds
-						skeyids, errget := slice.GetKeyIdList()
-						if errget != nil {
-							select {
-							case errCh <- errget:
-							default:
-							}
-							logging.Errorf("StorageMgr::handleEncryptionDropKey GetKeyIdList for instId:%v partnId:%v err:%v", instId, slice.IndexPartnId(), errget)
-							return
-						}
-						isSliceWithActiveKey := false
-						for _, keyid := range skeyids {
-							if earkey.Id == string(keyid) {
-								isSliceWithActiveKey = true
-								break
-							}
-						}
-						if !isSliceWithActiveKey {
-							errset := slice.SetCurrentEncryptionKey(earkey.Key, []byte(earkey.Id), earkey.Cipher)
-							if errset != nil {
-								logging.Errorf("StorageMgr::handleEncryptionDropKey SetCurrentEncryptionKey for instId:%v partnId:%v err:%v", instId, slice.IndexPartnId(), errset)
-								// Storage can't switch the key now, retry the drop key. The
-								// next attempt sets the active key again before DropKeys.
-								if errors.Is(errset, ErrRetrySetCurrentKey) {
-									errMu.Lock()
-									dropKeyRetryErr = ErrRetryDropKey
-									errMu.Unlock()
-									return
-								}
-								select {
-								case errCh <- errset:
-								default:
-								}
+						// Always set the active key before DropKeys: a failed previous update can
+						// leave a dropped key current in some stores, which the slice's key list
+						// does not show. Setting the same key again is harmless.
+						errset := slice.SetCurrentEncryptionKey(earkey.Key, []byte(earkey.Id), earkey.Cipher)
+						if errset != nil {
+							logging.Errorf("StorageMgr::handleEncryptionDropKey SetCurrentEncryptionKey for instId:%v partnId:%v err:%v", instId, slice.IndexPartnId(), errset)
+							// Storage can't switch the key now, retry the drop key. The
+							// next attempt sets the active key again before DropKeys.
+							if errors.Is(errset, ErrRetrySetCurrentKey) {
+								errMu.Lock()
+								dropKeyRetryErr = ErrRetryDropKey
+								errMu.Unlock()
 								return
 							}
+							select {
+							case errCh <- errset:
+							default:
+							}
+							return
 						}
-
+						slice.SetInUseKeys(kdt, earkey.Id)
 						// Slice will use recent key for encrypting data encrypted with dropKeys.
 						respChSlice := make(chan error, 1)
-						sliceKeyIds := make([]string, len(skeyids))
-						for i, keyid := range skeyids {
-							sliceKeyIds[i] = string(keyid)
-						}
-						logging.Infof("StorageMgr::handleEncryptionDropKey calling slice.DropKeys for instId:%v partnId:%v sliceId:%v numKeys:%v keyIds:%v",
-							instId, slice.IndexPartnId(), slice.Id(), len(skeyids), logKeyIDs(sliceKeyIds...))
+						logging.Infof("StorageMgr::handleEncryptionDropKey calling slice.DropKeys for instId:%v partnId:%v sliceId:%v",
+							instId, slice.IndexPartnId(), slice.Id())
 						slice.DropKeys(dropKeyIdsBytes, respChSlice)
 						errResp := <-respChSlice
 						if errResp != nil {
