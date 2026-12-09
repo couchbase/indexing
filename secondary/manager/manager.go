@@ -446,6 +446,15 @@ func (mgr *IndexManager) ServerAuth(conn net.Conn) (*gometaC.PeerPipe, gometaC.P
 		return nil, nil, authErr
 	}
 
+	if allowed, err := creds.IsAllowed("cluster.admin.internal.index!write"); err != nil || !allowed {
+		logging.Errorf("IndexManager:ServerAuth user %v not authorized, allowed %v, err %v, for connection %v:%v",
+			logging.TagUD(creds.Name()), allowed, err, laddr, raddr)
+
+		send(transport.AUTH_FAILURE, common.ErrAuthForbidden.Error())
+
+		return nil, nil, common.ErrAuthForbidden
+	}
+
 	logging.Infof("IndexManager:ServerAuth auth successful for connection %v:%v", laddr, raddr)
 	send(transport.AUTH_SUCCESS, "")
 
