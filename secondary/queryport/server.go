@@ -315,9 +315,12 @@ func (s *Server) doAuth(conn net.Conn) (interface{}, uint32, error) {
 				s.logPrefix, raddr, err, creds == nil)
 			code = transport.AUTH_FAILURE
 			authErr = errors.New("Unauthenticated access. Authentication failure.")
+		} else if allowed, err := creds.IsAllowed("cluster.admin.internal.index!read"); err != nil || !allowed {
+			logging.Errorf("%v connection %q doAuth() user %v not authorized, allowed %v, err %v",
+				s.logPrefix, raddr, logging.TagUD(creds.Name()), allowed, err)
+			code = transport.AUTH_FAILURE
+			authErr = c.ErrAuthForbidden
 		} else {
-			// TODO: RBAC
-
 			code = transport.AUTH_SUCCESS
 		}
 

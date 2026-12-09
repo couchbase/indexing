@@ -67,6 +67,8 @@ var ErrUnmarshalFailed = errors.New("json.Unmarshal failed")
 
 var ErrAuthMissing = errors.New("Unauthenticated access. Missing authentication information.")
 
+var ErrAuthForbidden = errors.New("Forbidden. Insufficient privileges.")
+
 var ErrNumVbRange = errors.New("NumVbs out of valid range")
 
 // List of errors leading to failure of index creation
