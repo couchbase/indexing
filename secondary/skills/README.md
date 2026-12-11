@@ -4,9 +4,9 @@ Claude skills for GSI (Global Secondary Indexing) engineering work:
 
 | Skill | Purpose |
 |---|---|
-| **cbcollect-investigation** | Investigate cbcollect_info log bundles for indexer issues — crashes, failovers, upgrades, rebalance problems, slow scans, mutation-queue backlogs, warmup performance — for CBSE/MB cases. |
+| **cbcollect-investigation** | Investigate cbcollect_info log bundles for indexer issues — crashes, failovers, upgrades, rebalance problems, slow scans, mutation-queue backlogs, warmup performance — for CBSE/MB cases. Also reads single logs out of remote collect zips (`zipremote.py`) and queries `stats_snapshot` metric history with a local Prometheus. |
 | **ci-investigation** | Triage GSI CI failures from ci2i-unstable — both build breaks (`gsi-current.html` + make logs) and functional-test failures (`gsi-*.fail.html`). |
-| **run-couchbase-server** | Run and drive a local dev cluster from a source checkout — start/stop `cluster_run` with any topology, spawn offset nodes for mixed-mode clusters, add/remove nodes, load data (cbworkloadgen, randdocs), create GSI indexes and verify scans, rebuild + hot-restart the indexer, smoke-test end-to-end. |
+| **run-couchbase-server** | Run and drive a local dev cluster from a source checkout — start/stop `cluster_run` with any topology, spawn offset nodes for mixed-mode clusters, add/remove nodes, load data (cbworkloadgen, randdocs), create GSI indexes and verify scans, rebuild + hot-restart the indexer, smoke-test end-to-end. Also hand-builds indexer, projector or cbq-engine from a worktree and swaps it into the cluster (`hand-build.py`), and runs GSI against a local faiss build. |
 
 All skills share one path convention and one config file, so setup is done once.
 
@@ -31,13 +31,17 @@ Result:
 ~/.claude/skills/
 ├── cbcollect-investigation/
 │   ├── SKILL.md
-│   └── references/          # workflows, gotchas, commands, scan/flush deep dives, build-and-test
+│   ├── zipremote.py         # read single files out of a remote zip (https or s3) with range requests
+│   └── references/          # workflows, gotchas, commands, scan/flush deep dives, build-and-test,
+│                            # fetching logs, stats_snapshot with Prometheus
 ├── ci-investigation/
 │   ├── SKILL.md
 │   └── references/          # known failure patterns (cgo invariant, TMPFAIL cascades, ...)
 └── run-couchbase-server/
     ├── SKILL.md             # cluster ops: start/init/topology/offset nodes/add-remove/load/index
-    └── smoke.sh             # end-to-end GSI smoke driver (topology-agnostic, run on request)
+    ├── hand-build.py        # rebuild a Go binary with the settings recorded in an installed one
+    ├── smoke.sh             # end-to-end GSI smoke driver (topology-agnostic, run on request)
+    └── references/          # hand-built binaries, local faiss builds
 ```
 
 `run-couchbase-server` can also live inside a checkout at
@@ -129,6 +133,8 @@ Just describe the task — the skills trigger on natural phrasing. Examples:
 - "Why are GSI scans slow in this bundle? Check primedur and retransmissions"
 - "num_items_flushed is stuck — check the mutation queue and the goroutine dump"
 - "Measure indexer warmup duration across all nodes"
+- "Get only the indexer and diag logs from the collect zips linked in this ticket"
+- "Start Prometheus on node 3's stats_snapshot and show disk busy % and indexer CPU from 10:00 to 11:00"
 
 **ci-investigation**
 
@@ -144,6 +150,9 @@ Just describe the task — the skills trigger on natural phrasing. Examples:
 - "Load 5K randdocs docs and index the city field"
 - "Start 2 more nodes at offset 2 and add one to the cluster as an index node"
 - "Rebuild the indexer and restart it in the running cluster"
+- "Build the indexer from my worktree and swap it in on n_1 only"
+- "Build cbq-engine with the GSI client from this worktree"
+- "Run TestCodebookIVFSQ against my local faiss build"
 - "Run the smoke test"
 
 Both skills are deliberately non-autonomous at the start: they present a plan
