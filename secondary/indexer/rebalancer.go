@@ -3653,8 +3653,11 @@ func isTokenDone(owner c.RebalancerType, tt *c.TransferToken) bool {
 		return false
 	}
 	if owner == c.SHARD_REBALANCER && tt.IsEmptyNodeBatch {
-		// tokens for emptyNodeBatching require diff logic in controlled mode
-		return tt.IsPendingReady && tt.State == c.TransferTokenInProgress
+		// tokens for emptyNodeBatching require diff logic in controlled mode.
+		// A token skipped by the destination (e.g. dropped keyspace) goes to
+		// Deleted without IsPendingReady and is also done.
+		return (tt.IsPendingReady && tt.State == c.TransferTokenInProgress) ||
+			tt.State == c.TransferTokenDeleted
 	}
 	return tt.State == c.TransferTokenDeleted
 }
