@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -3795,6 +3796,17 @@ func (s *statsManager) getLogStatsKey() (string, []byte) {
 	return s.logStatsKeyID, s.logStatsKey
 }
 
+// setLogStatsKey sets the key for new stats log files and returns whether it changed.
+// The caller rotates the stats log when it changed, so the active file uses the new key.
+func (s *statsManager) setLogStatsKey(earkey cbauthimpl.EaRKey) bool {
+	s.logStatsKeyMu.Lock()
+	defer s.logStatsKeyMu.Unlock()
+	keyChanged := earkey.Id != s.logStatsKeyID
+	s.logStatsKeyID = earkey.Id
+	s.logStatsKey = earkey.Key
+	return keyChanged
+}
+
 // NewStatsManager is the constructor for statsManager.
 func NewStatsManager(supvCmdch MsgChannel,
 	supvMsgch MsgChannel, config common.Config, encCallbacks StatsEncryptionCallbacks) (*statsManager, Message) {
@@ -6233,11 +6245,7 @@ func (s *statsManager) handleEncryptionUpdateKey(cmd Message) {
 	}
 	fp.mu.Unlock()
 
-	s.logStatsKeyMu.Lock()
-	keyChanged := earkey.Id != s.logStatsKeyID
-	s.logStatsKeyID = earkey.Id
-	s.logStatsKey = earkey.Key
-	s.logStatsKeyMu.Unlock()
+	keyChanged := s.setLogStatsKey(earkey)
 	if s.encCallbacks.setInUseKeys != nil {
 		s.encCallbacks.setInUseKeys(kdt, earkey.Id)
 	}
@@ -6314,9 +6322,38 @@ func (s *statsManager) handleEncryptionDropKey(cmd Message) {
 	baseName := conf["statsLogFname"].String()
 	var logFileErr error
 
-	// UpdateKey already updated the key state and called ForceRotateStatsLog,
-	// so the active log file is already using the correct key. DropKey only
-	// needs to re-encrypt or decrypt the already-rotated backup files.
+	// UpdateKey normally has already switched the stats log to activeEarKey. If it
+	// failed or was skipped, switch now and rotate, so the active file uses activeEarKey
+	// and the outgoing file becomes a backup re-encrypted or decrypted below. Rotate before
+	// PauseRotation, as a rotation while paused is skipped.
+	rotate := s.setLogStatsKey(activeEarKey)
+	if rotate {
+		logging.Infof("StatsManager::handleEncryptionDropKey stats log key set to %v",
+			logKeyIDs(activeEarKey.Id))
+	} else if logDir != "" && baseName != "" {
+		// The key is already activeEarKey, yet the active file can still be on a dropped
+		// key: a rotation on a key change (UpdateKey, or tryEnableStatsLog at start up)
+		// failed, e.g. on a disk error, and left the file on the old key. Only rotated
+		// files are re-encrypted or decrypted below, and on success EncryptionMgr removes
+		// the dropped keys from the in-use keys. Without a rotation here ns_server could
+		// delete a key that the active file still needs. fileKeyID is "" for a plaintext
+		// file, which a drop of "" (encryption enabled) rotates too.
+		fileKeyID, err := common.GetStatsLogFileKeyID(filepath.Join(logDir, baseName))
+		if (err == nil || errors.Is(err, common.ErrCBCryptoHeader)) &&
+			fileKeyID != activeEarKey.Id && slices.Contains(dropKeyIds, fileKeyID) {
+			logging.Infof("StatsManager::handleEncryptionDropKey active stats log on "+
+				"dropped key %v, rotating to %v", logKeyIDs(fileKeyID), logKeyIDs(activeEarKey.Id))
+			rotate = true
+		}
+	}
+	if rotate {
+		if s.encCallbacks.setInUseKeys != nil {
+			s.encCallbacks.setInUseKeys(kdt, activeEarKey.Id)
+		}
+		common.ForceRotateStatsLog()
+	}
+
+	// DropKey only needs to re-encrypt or decrypt the rotated backup files.
 	if s.logStatsHandler != nil && logDir != "" && baseName != "" {
 		s.logStatsHandler.PauseRotation()
 		defer s.logStatsHandler.ResumeRotation()

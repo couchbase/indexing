@@ -35,6 +35,7 @@ import (
 	"io/ioutil"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -975,6 +976,18 @@ func validateSettings(value []byte, current common.Config, internal bool) error 
 	if val, ok := newConfig["indexer.vbseqnos.workers_per_reader"]; ok {
 		if val.Int() <= 0 {
 			return errors.New("indexer.vbseqnos.workers_per_reader Setting should be an integer greater than 0")
+		}
+	}
+
+	// statsLogFname is joined under log_dir and rotated by stripping a ".log"
+	// suffix, so allow only a bare file name ending in .log.
+	for _, key := range []string{"indexer.statsLogFname", "projector.statsLogFname"} {
+		if val, ok := newConfig[key]; ok {
+			fname := val.String()
+			if filepath.Base(fname) != fname || !strings.HasSuffix(fname, ".log") ||
+				len(fname) <= len(".log") {
+				return fmt.Errorf("Setting %v must be a bare file name ending in .log", key)
+			}
 		}
 	}
 

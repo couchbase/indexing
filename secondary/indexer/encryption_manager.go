@@ -850,12 +850,12 @@ func (e *EncryptionMgr) getUnencryptedBuckets(bucketUUIDs []string) []string {
 func (e *EncryptionMgr) getKeyPathsByKeyIDs(keyIDs []common.KeyID) map[common.KeyID]*EaRKeyPathInfo {
 	result := make(map[common.KeyID]*EaRKeyPathInfo, len(keyIDs))
 
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
 	// resolve attempts to populate result[keyID] from the current cache and
 	// returns true if every non-empty keyID is now resolved.
 	resolve := func() bool {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+
 		allFound := true
 		for _, keyID := range keyIDs {
 			if keyID == "" {
@@ -885,17 +885,18 @@ func (e *EncryptionMgr) getKeyPathsByKeyIDs(keyIDs []common.KeyID) map[common.Ke
 	}
 
 	// Some keys were not in cache; refresh all bucket KDTs from cbauth and retry.
-	e.refreshAllBucketKeys(true /*noLock*/)
+	// e.mu is not held while waiting: refreshKeysCallback takes e.mu, and
+	// ns_server pushes the next key type only after it returns.
+	e.refreshAllBucketKeys()
 	resolve()
 
 	return result
 }
 
-// refreshAllBucketKeys fetches and caches encryption key info for every bucket
-// KDT known to cinfoProvider. This repopulates dataTypeKeyInfoMap, kdtKeyidKeyMap
-// and keyidKdtMap for all buckets. When noLock is true the caller must already
-// hold e.mu (the NoLock cache setter is used); otherwise locking is internal.
-func (e *EncryptionMgr) refreshAllBucketKeys(noLock bool) {
+// refreshAllBucketKeys waits for the keys of every bucket KDT known to
+// cinfoProvider and caches them. This repopulates dataTypeKeyInfoMap,
+// kdtKeyidKeyMap and keyidKdtMap for all buckets. The caller must not hold e.mu.
+func (e *EncryptionMgr) refreshAllBucketKeys() {
 	var buckets []couchbase.BucketName
 	func() {
 		e.cinfoProviderLock.RLock()
@@ -910,19 +911,28 @@ func (e *EncryptionMgr) refreshAllBucketKeys(noLock bool) {
 			continue
 		}
 		kdt := GetBucketKDT(bucket.UUID)
-		ctx := context.Background()
-		encrKeysInfo, err := cbauth.GetEncryptionKeysBlocking(ctx, kdt)
+		encrKeysInfo, err := cbauth.GetEncryptionKeysBlocking(context.Background(), kdt)
 		if err != nil {
 			logging.Fatalf("EncryptionMgr:refreshAllBucketKeys for bucket:%v err:%v", bucket.Name, err)
 			panic(err)
 		}
-		if noLock {
-			e.SetClusterEncrKeysInfoNoLock(kdt, encrKeysInfo)
-		} else {
-			e.SetClusterEncrKeysInfo(kdt, encrKeysInfo)
-		}
+		e.cacheLatestKeys(kdt, encrKeysInfo)
 		logging.Infof("EncryptionMgr:refreshAllBucketKeys cached keys for bucket %v", bucket)
 	}
+}
+
+// cacheLatestKeys caches and returns the newest keys that cbauth has for kdt,
+// or fetched if cbauth has none. Reading them under e.mu keeps a caller that
+// fetched keys earlier from overwriting newer keys cached by another caller.
+func (e *EncryptionMgr) cacheLatestKeys(kdt KeyDataType, fetched *EncrKeysInfo) *EncrKeysInfo {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if latest, err := cbauth.GetEncryptionKeys(kdt); err == nil {
+		fetched = latest
+	}
+	e.SetClusterEncrKeysInfoNoLock(kdt, fetched)
+	return fetched
 }
 
 func (e *EncryptionMgr) cacheKeysForBootstrap() {
@@ -933,11 +943,11 @@ func (e *EncryptionMgr) cacheKeysForBootstrap() {
 		logging.Fatalf("EncryptionMgr:caching keys for config err:%v", err)
 		panic(err)
 	}
-	e.SetClusterEncrKeysInfo(MetadataKDT, encrKeysInfo)
+	e.cacheLatestKeys(MetadataKDT, encrKeysInfo)
 	logging.Infof("EncryptionMgr:cached keys for %v", logKDT(MetadataKDT))
 
 	// Cache keys for buckets
-	e.refreshAllBucketKeys(false /*noLock*/)
+	e.refreshAllBucketKeys()
 
 	logCtx := context.Background()
 	logEncrKeysInfo, logErr := cbauth.GetEncryptionKeysBlocking(logCtx, LogdataKDT)
@@ -945,7 +955,7 @@ func (e *EncryptionMgr) cacheKeysForBootstrap() {
 		logging.Fatalf("EncryptionMgr:caching keys for log err:%v", logErr)
 		panic(logErr)
 	}
-	e.SetClusterEncrKeysInfo(LogdataKDT, logEncrKeysInfo)
+	e.cacheLatestKeys(LogdataKDT, logEncrKeysInfo)
 	logging.Infof("EncryptionMgr:cached keys for log")
 
 	close(e.cachingDone)
@@ -1361,25 +1371,34 @@ func (e *EncryptionMgr) getKeyCipherById(keyId string) ([]byte, string) {
 		return []byte{}, CipherNameNone
 	}
 
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	// lookup returns the cached kdt and key for keyId.
+	lookup := func() (kdt KeyDataType, ok bool, earkey EaRKey, err error) {
+		e.mu.Lock()
+		defer e.mu.Unlock()
 
-	kdt, ok := e.keyidKdtMap[keyId]
+		if kdt, ok = e.keyidKdtMap[keyId]; ok {
+			earkey, err = e.getKeyCacheByKeyid(kdt, keyId)
+		}
+		return
+	}
+
+	// e.mu is not held while waiting for keys: refreshKeysCallback takes e.mu,
+	// and ns_server pushes the next key type only after it returns.
+	kdt, ok, earkey, err := lookup()
 	if !ok {
 		// kdt for the keyid is not cached thus refresh keys for all bucket KDTs
 		// from cbauth and retry. Keyids are unique across buckets.
-		e.refreshAllBucketKeys(true /*noLock*/)
+		e.refreshAllBucketKeys()
 
 		// ENCRYPT_TODO: Try getting keys for keydatatypes log, config, audit when being used to match with keyId.
 
-		kdt, ok = e.keyidKdtMap[keyId]
+		kdt, ok, earkey, err = lookup()
 		if !ok {
 			// No keydata is available for keyId for all possible keydatatypes
 			return []byte{}, CipherNameNone
 		}
 	}
 
-	earkey, err := e.getKeyCacheByKeyid(kdt, keyId)
 	if err != nil {
 		logging.Warnf("EncryptionMgr:getKeyCipherById for key:%v err:%v",
 			logKeyIDs(keyId), err.Error())
@@ -1393,6 +1412,14 @@ func (e *EncryptionMgr) getKeyCipherById(keyId string) ([]byte, string) {
 		logging.Fatalf("EncryptionMgr:getKeyCipherById retry for key:%v err:%v",
 			logKeyIDs(keyId), err.Error())
 		panic(err)
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	// A refreshKeysCallback may have cached newer keys during the wait.
+	if latest, err := cbauth.GetEncryptionKeys(kdt); err == nil {
+		encrKeysInfo = latest
 	}
 	// Update encryption related info
 	e.SetClusterEncrKeysInfoNoLock(kdt, encrKeysInfo)
@@ -1452,7 +1479,7 @@ func (e *EncryptionMgr) getActiveKeyIdCipher(typename, bucketUUID string) ([]byt
 		panic(err)
 	}
 	// Update encryption related info
-	e.SetClusterEncrKeysInfo(kdt, encrKeysInfoPtr)
+	e.cacheLatestKeys(kdt, encrKeysInfoPtr)
 
 	// Try getting active key as info is updated
 	encrKeysInfo, err = e.GetClusterEncrKeysInfo(KeyDataType{TypeName: typename, BucketUUID: bucketUUID})
@@ -1567,7 +1594,7 @@ func (e *EncryptionMgr) refreshKeysCallback(kdt KeyDataType) error {
 		// If the keys are not available when you call GetEncryptionKeys() from the refreshKeysCallback callback, it is a hard error
 		panic(err)
 	}
-	e.SetClusterEncrKeysInfo(kdt, encrKeysInfo)
+	encrKeysInfo = e.cacheLatestKeys(kdt, encrKeysInfo)
 
 	earkey := getActiveEarKeyFromEncrKeysInfo(*encrKeysInfo)
 
@@ -1658,7 +1685,7 @@ func (e *EncryptionMgr) dropKeysCallback(kdt KeyDataType, keyids []string) {
 	}
 
 	// This updates keys cache
-	e.SetClusterEncrKeysInfo(kdt, encrKeysInfo)
+	encrKeysInfo = e.cacheLatestKeys(kdt, encrKeysInfo)
 
 	earkey := getActiveEarKeyFromEncrKeysInfo(*encrKeysInfo)
 
@@ -1755,33 +1782,45 @@ func (e *EncryptionMgr) getActiveKeyCipherMetadataCb() (*EaRKey, error) {
 }
 
 func (e *EncryptionMgr) getKeyCipherByIDMetadataCb(keyID common.KeyID) (*EaRKey, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
 	if keyID == "" {
 		return &cbauthimpl.EaRKey{}, nil
 	}
 
-	key, err := e.getKeyCacheByKeyid(MetadataKDT, keyID)
-	if err == nil {
-		return &key, err
-	}
+	var key EaRKey
+	var err error
+	func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
 
-	// do sync + blocking sync
-	info, err := cbauth.GetEncryptionKeys(MetadataKDT)
-	if err == nil {
-		e.SetClusterEncrKeysInfoNoLock(MetadataKDT, info)
-	} else {
-		info, err = cbauth.GetEncryptionKeysBlocking(context.Background(), MetadataKDT)
-		e.SetClusterEncrKeysInfoNoLock(MetadataKDT, info)
-	}
-
-	if err == nil {
 		key, err = e.getKeyCacheByKeyid(MetadataKDT, keyID)
-		return &key, err
+	}()
+	if err == nil {
+		return &key, nil
 	}
 
-	return nil, err
+	// Wait without e.mu: refreshKeysCallback takes e.mu, and ns_server pushes
+	// the next key type only after the callback for the previous one returns.
+	if _, err = cbauth.GetEncryptionKeysBlocking(context.Background(), MetadataKDT); err != nil {
+		return nil, err
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if key, err = e.getKeyCacheByKeyid(MetadataKDT, keyID); err == nil {
+		return &key, nil
+	}
+
+	info, err := cbauth.GetEncryptionKeys(MetadataKDT)
+	if err != nil {
+		return nil, err
+	}
+	e.SetClusterEncrKeysInfoNoLock(MetadataKDT, info)
+
+	if key, err = e.getKeyCacheByKeyid(MetadataKDT, keyID); err != nil {
+		return nil, err
+	}
+	return &key, nil
 }
 
 func (e *EncryptionMgr) getEncryptionKeysMetadataCb() (*EncrKeysInfo, error) {
