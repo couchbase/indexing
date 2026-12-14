@@ -757,15 +757,19 @@ func (s *Server) doAuth(conn net.Conn) (interface{}, error) {
 
 	} else {
 		// The upgraded server always accepts the auth request.
-		_, err = cbauth.Auth(req.GetUser(), req.GetPass())
+		creds, err := cbauth.Auth(req.GetUser(), req.GetPass())
 		if err != nil {
 			logging.Errorf("%v connection %q doAuth() error %v", s.logPrefix, raddr, err)
 			return nil, errors.New("Unauthenticated access. Authentication failure.")
 		}
 
-		logging.Infof("%v connection %q auth successful", s.logPrefix, raddr)
+		if allowed, err := creds.IsAllowed("cluster.admin.internal.index!write"); err != nil || !allowed {
+			logging.Errorf("%v connection %q doAuth() user %v not authorized, allowed %v, err %v",
+				s.logPrefix, raddr, logging.TagUD(creds.Name()), allowed, err)
+			return nil, c.ErrAuthForbidden
+		}
 
-		// TODO: RBAC
+		logging.Infof("%v connection %q auth successful", s.logPrefix, raddr)
 
 		return nil, nil
 	}
