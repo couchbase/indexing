@@ -310,16 +310,19 @@ func (s *Server) doAuth(conn net.Conn) (interface{}, uint32, error) {
 	} else {
 		// The upgraded server always responds to the AuthRequest.
 
-		_, err = cbauth.Auth(req.GetUser(), req.GetPass())
+		creds, err := cbauth.Auth(req.GetUser(), req.GetPass())
 		if err != nil {
 			logging.Errorf("%v connection %q doAuth() error %v", s.logPrefix, raddr, err)
 			code = transport.AUTH_FAILURE
 			authErr = errors.New("Unauthenticated access. Authentication failure.")
+		} else if allowed, err := creds.IsAllowed("cluster.admin.internal.index!read"); err != nil || !allowed {
+			logging.Errorf("%v connection %q doAuth() user %v not authorized, allowed %v, err %v",
+				s.logPrefix, raddr, logging.TagUD(creds.Name()), allowed, err)
+			code = transport.AUTH_FAILURE
+			authErr = c.ErrAuthForbidden
+		} else {
+			code = transport.AUTH_SUCCESS
 		}
-
-		// TODO: RBAC
-
-		code = transport.AUTH_SUCCESS
 	}
 
 	resp := &protobuf.AuthResponse{
