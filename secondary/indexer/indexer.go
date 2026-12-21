@@ -9428,7 +9428,7 @@ func (idx *indexer) cleanupRebalStagingDir() error {
 		return nil
 	}
 
-	if rpcDir != "" && common.GetStorageMode() == common.PLASMA {
+	if rpcDir != "" && common.GetClusterStorageMode() == common.PLASMA {
 		storageDir, _ := common.GetStorageDirs(idx.config, common.Plasma_StorageEngine)
 		if err := cleanupStagingDir(storageDir); err != nil {
 			return err
@@ -9437,6 +9437,9 @@ func (idx *indexer) cleanupRebalStagingDir() error {
 		if err := cleanupStagingDir(bhiveEngineDir); err != nil {
 			return err
 		}
+	} else {
+		logging.Infof("Indexer::cleanupRebalStagingDir skipped, rpcDir: %v, cluster storage mode: %v",
+			rpcDir, common.GetClusterStorageMode())
 	}
 
 	return nil
